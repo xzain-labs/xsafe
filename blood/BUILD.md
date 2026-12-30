@@ -18,6 +18,15 @@ The build was produced by cross-compiling from x86-64 with clang 18 + lld and an
 aarch64 musl sysroot, and checked by running it under qemu-aarch64. It has not been
 run on the target machine yet, so the first real test is Zain's.
 
+If you add another binary to this repository, set its mode in the index explicitly:
+
+```sh
+git update-index --chmod=+x blood/<name>
+```
+
+Some checkouts have `core.fileMode` off, and then `git add` records 644 for a file
+that is 755 on disk. That is how the first binary here arrived without its exec bit.
+
 The rest of this file is how to build it yourself, which is the alternative path,
 not a requirement. A binary built for the wrong architecture fails with
 `Exec format error` — that is why the earlier x86-64 build was removed, and why
