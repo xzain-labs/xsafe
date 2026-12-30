@@ -34,6 +34,7 @@ import { SessionStore } from '../src/store.js';
 import { listConfigs } from '../src/router.js';
 import { CookieJar, domainMatches, pathMatches } from '../src/cookies.js';
 import { backoffMs, RetryGate } from '../src/backoff.js';
+import { chooseDnsServers, parseDnsFromConf, renderResolvConf, hasDockerResolver, readResolvServers } from '../src/dns.js';
 import { normaliseConfig, summariseConfig, isFullTunnel, describeChanges } from '../src/wireguard.js';
 
 const PROTON_CONF = `[Interface]
@@ -658,4 +659,54 @@ test('the provisioner pulls missing images once and gates its retries', () => {
   assert.match(source, /if \(shouldLog\)/);
   // Normalisation is cached per file hash rather than rewritten every tick.
   assert.match(source, /cached\.rawSha !== rawSha/);
+});
+
+test('worker DNS never includes Docker embedded resolver, and prefers the conf', () => {
+  assert.deepEqual(parseDnsFromConf('[Interface]\nDNS = 10.2.0.1, 10.2.0.2\n'), ['10.2.0.1', '10.2.0.2']);
+  assert.deepEqual(parseDnsFromConf('[Interface]\nAddress = 10.2.0.2/32\n'), []);
+
+  // env wins over the config, config wins over the defaults
+  assert.deepEqual(chooseDnsServers({ confText: 'DNS = 10.2.0.1', envValue: '9.9.9.9' }), ['9.9.9.9']);
+  assert.deepEqual(chooseDnsServers({ confText: 'DNS = 10.2.0.1', envValue: '' }), ['10.2.0.1']);
+  assert.deepEqual(chooseDnsServers({}), ['1.1.1.1', '9.9.9.9', '8.8.8.8']);
+
+  const rendered = renderResolvConf(['127.0.0.11', '1.1.1.1']);
+  assert.match(rendered, /nameserver 1\.1\.1\.1/);
+  assert.doesNotMatch(rendered, /127\.0\.0\.11/, 'the Docker resolver must never be written');
+
+  assert.equal(hasDockerResolver(['127.0.0.11']), true);
+  assert.equal(hasDockerResolver(['1.1.1.1']), false);
+});
+
+test('the entrypoint rewrites the resolver list for workers only', () => {
+  const scriptPath = path.join(rootDir, 'deploy', 'entrypoint.sh');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-dns-'));
+  const resolv = path.join(dir, 'resolv.conf');
+  fs.writeFileSync(resolv, 'nameserver 127.0.0.11\n');
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-dns-data-'));
+  execFileSync('sh', [scriptPath, 'true'], {
+    env: {
+      ...process.env,
+      XSAFE_ROLE: 'worker',
+      XSAFE_DNS_SERVERS: '9.9.9.9 1.1.1.1',
+      XSAFE_RESOLV_CONF: resolv,
+      XSAFE_DATA_DIR: dataDir,
+      XSAFE_DOCKER_GID: '',
+    },
+    stdio: 'pipe',
+  });
+  const written = fs.readFileSync(resolv, 'utf8');
+  assert.match(written, /nameserver 9\.9\.9\.9/);
+  assert.match(written, /nameserver 1\.1\.1\.1/);
+  assert.doesNotMatch(written, /127\.0\.0\.11/);
+
+  // The router (direct egress) must keep the host's resolvers.
+  const resolv2 = path.join(dir, 'resolv2.conf');
+  fs.writeFileSync(resolv2, 'nameserver 127.0.0.11\n');
+  execFileSync('sh', [scriptPath, 'true'], {
+    env: { ...process.env, XSAFE_ROLE: 'router', XSAFE_DNS_SERVERS: '9.9.9.9', XSAFE_RESOLV_CONF: resolv2, XSAFE_DATA_DIR: dataDir },
+    stdio: 'pipe',
+  });
+  assert.match(fs.readFileSync(resolv2, 'utf8'), /127\.0\.0\.11/);
 });

@@ -224,6 +224,20 @@ Status is written to `<data>/egress-<config>.json` and surfaced in the dashboard
 
 Regression cover: unit tests feed exactly this Proton shape and assert that `Table` is gone, no `ip rule`/`lookup main` survives, `AllowedIPs`, `MTU`, `Address` and `Endpoint` are intact, that normalisation is idempotent, and that a split-tunnel config is not mistaken for a full tunnel.
 
+### 6.2 Name resolution
+
+A tunnel that carries packets but not names is not a tunnel. The first real browser session on the reference machine returned a local filter's block page for `duckduckgo.com` while the egress IP was correct, which exposed two failures at once: sites blocked by the local resolver are unreachable, and every hostname is visible to the local network and the ISP.
+
+Cause: a container's `/etc/resolv.conf` points at Docker's embedded resolver `127.0.0.11`. `dockerd` answers those queries from the **host** namespace with the host's resolvers, so resolution happens outside the tunnel even though the traffic does not.
+
+Design:
+
+1. **Resolution inside the tunnel.** For the `worker` role the entrypoint rewrites `/etc/resolv.conf` before dropping privileges, replacing the Docker resolver with real upstream resolvers: `XSAFE_DNS_SERVERS` if set, else the `DNS =` line of the WireGuard config, else `1.1.1.1`, `9.9.9.9`, `8.8.8.8`. The worker shares the egress container's network namespace, so those queries are routed through the tunnel by the kernel. No relay process, no extra capability, no port binding.
+2. **Fail closed.** If the resolver list still contains `127.0.0.11` when a worker starts, it logs `dns_leak_risk` and exits non-zero instead of proxying. There is no silent fallback because there is no other resolver left in the file. The `direct` config is deliberately exempt: it egresses from the host and keeps the host's resolver.
+3. **Provable.** `GET /internal/dns-status` reports the resolvers in force and whether Docker's is among them; `POST /internal/dns-check {name}` resolves a name and returns the answer, the resolvers and the timing. The provisioner records both in `<data>/egress-<config>.json` and marks the config `dns-leak` — a failure state, shown red in the dashboard — if the embedded resolver is still in play. The dashboard shows the resolver list next to the egress IP for every tunnelled config.
+
+Limits, stated plainly: the upstream resolver sees the queries (as with any VPN), and a provider that hijacks UDP/53 changes which resolver answers. TCP fallback and DoH are out of scope for this slice.
+
 ## 7. Security model
 
 - **Session hash = bearer token.** Possession is authority. The hash is not guessable (128 bits) and is not derived from anything. Logs show the first 6 characters only.
@@ -289,6 +303,7 @@ Per-session timeline, per-host latency, error rates by status class, session com
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
 | Fingerprinting sites reject the proxy | product looks broken on some sites | document the class-wide ceiling, test list in §9, per-site notes in the dashboard |
+| Name resolution outside the tunnel (Docker's `127.0.0.11` answered from the host) | hostnames leak to the local network and the ISP; locally filtered sites look broken | resolvers rewritten inside the tunnel, worker fails closed if the Docker resolver remains, and the provisioner verifies and reports it per config (§6.2) |
 | Provider configs that pin a routing table (Proton `Table = 51820`) egress from the host while looking healthy | silent leak, wrong exit IP | normalised before mount, and every config is verified from inside its namespace against the host IP (§6.1) |
 | Wisp is raw TCP | abuse, SSRF-ish reach | §8.5 before public exposure |
 | Cookie/storage gap until §8.1–8.2 | session not portable across browsers | stated plainly in the UI until closed |

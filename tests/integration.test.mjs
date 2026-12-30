@@ -306,3 +306,53 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
     assert.equal(allowed.status, 200);
   });
 });
+
+test('a worker refuses to start when it would resolve through Docker', { timeout: 30000 }, async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-dnsint-data-'));
+  const configsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-dnsint-configs-'));
+  fs.writeFileSync(path.join(configsDir, 'us-21.conf'), '[Interface]\nPrivateKey = redacted\n');
+  const port = 18600 + Math.floor(Math.random() * 200);
+
+  const leakingResolv = path.join(dataDir, 'resolv-leak.conf');
+  fs.writeFileSync(leakingResolv, 'nameserver 127.0.0.11\n');
+
+  const env = {
+    ...process.env,
+    XSAFE_DATA_DIR: dataDir,
+    XSAFE_CONFIGS_DIR: configsDir,
+    XSAFE_INTERNAL_TOKEN: 'dns-token',
+    XSAFE_ROLE: 'worker',
+    XSAFE_CONFIG: 'us-21',
+    PORT: String(port),
+  };
+
+  // Docker's embedded resolver present: exit non-zero, say why, do not listen.
+  const leaking = spawn(process.execPath, [path.join(root, 'src', 'index.js')], {
+    env: { ...env, XSAFE_RESOLV_CONF: leakingResolv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  leaking.stdout.on('data', (chunk) => (output += chunk));
+  leaking.stderr.on('data', (chunk) => (output += chunk));
+  const code = await new Promise((resolve) => leaking.on('exit', resolve));
+  assert.notEqual(code, 0, 'a leaking worker must not start');
+  assert.match(output, /dns_leak_risk/);
+  assert.match(output, /127\.0\.0\.11/);
+
+  // A resolver inside the tunnel: starts, and reports what it uses.
+  const goodResolv = path.join(dataDir, 'resolv-good.conf');
+  fs.writeFileSync(goodResolv, 'nameserver 9.9.9.9\nnameserver 1.1.1.1\n');
+  const good = spawn(process.execPath, [path.join(root, 'src', 'index.js')], {
+    env: { ...env, PORT: String(port + 1), XSAFE_RESOLV_CONF: goodResolv },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(() => good.kill('SIGTERM'));
+  const origin = `http://127.0.0.1:${port + 1}`;
+  await waitFor(`${origin}/health`);
+  const status = await (
+    await fetch(`${origin}/internal/dns-status`, { headers: { 'x-xsafe-internal': 'dns-token' } })
+  ).json();
+  assert.deepEqual(status.servers, ['9.9.9.9', '1.1.1.1']);
+  assert.equal(status.dockerEmbedded, false);
+  assert.match(status.summary, /9\.9\.9\.9/);
+});

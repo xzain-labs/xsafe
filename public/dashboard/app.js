@@ -112,7 +112,8 @@ function renderConfigs(configs) {
                     ? 'LEAK — egress equals host IP'
                     : 'not verified'
               }</span></div>
-              ${cfg.egress.changes ? `<div class="row"><span>normalised</span><span>${cfg.egress.changes}</span></div>` : ''}`
+              ${cfg.egress.changes ? `<div class="row"><span>normalised</span><span>${cfg.egress.changes}</span></div>` : ''}
+              ${cfg.egress.dns ? `<div class="row"><span>dns</span><span class="${cfg.egress.dns.dockerEmbedded ? 'bad-text' : 'ok-text'}">${cfg.egress.dns.dockerEmbedded ? 'Docker resolver (leaks hostnames)' : cfg.egress.dns.summary}</span></div>` : ''}`
             : ''
         }
         ${cfg.online ? '' : `<div class="row"><span>error</span><span>${cfg.error || ''}</span></div>`}

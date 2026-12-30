@@ -8,6 +8,7 @@ import { config } from './env.js';
 import { slugify, isConfigId } from './util.js';
 import { normaliseConfig, describeChanges, summariseConfig, isFullTunnel } from './wireguard.js';
 import { RetryGate } from './backoff.js';
+import { chooseDnsServers, describeDns } from './dns.js';
 
 const POLL_MS = Math.max(2, Number(process.env.XSAFE_POLL_SECONDS || 5)) * 1000;
 const NETWORK = process.env.XSAFE_NETWORK || 'xsafe';
@@ -198,7 +199,7 @@ async function ensureEgress(docker, { id, hostConfigFile, network, confSha }) {
   return { name, created: true };
 }
 
-async function ensureWorker(docker, { id, egressName, hostData, token, egressSha, image = WORKER_IMAGE }) {
+async function ensureWorker(docker, { id, egressName, hostData, token, egressSha, image = WORKER_IMAGE, dnsServers = [] }) {
   const name = `xsafe-worker-${id}`;
   const existing = await findContainer(docker, name);
   if (existing) {
@@ -220,6 +221,7 @@ async function ensureWorker(docker, { id, egressName, hostData, token, egressSha
       'XSAFE_DATA_DIR=/data',
       'XSAFE_CONFIGS_DIR=/configs',
       `XSAFE_INTERNAL_TOKEN=${token}`,
+      `XSAFE_DNS_SERVERS=${(dnsServers || []).join(' ')}`,
     ],
     HostConfig: {
       Binds: [`${hostData}:/data`],
@@ -269,6 +271,17 @@ async function verifyEgress({ id, token, confSha, changes, summary }) {
   const fresh = previous && previous.confSha === confSha && Date.now() - new Date(previous.checkedAt).getTime() < 10 * 60 * 1000;
   if (fresh && previous.state === 'ok') return previous;
 
+  let dns = null;
+  try {
+    const response = await fetch(`http://xsafe-egress-${id}:${WORKER_PORT}/internal/dns-status`, {
+      headers: { 'x-xsafe-internal': token },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (response.ok) dns = await response.json();
+  } catch {
+    dns = null;
+  }
+
   const hostIp = await hostEgressIp();
   const url = `http://xsafe-egress-${id}:${WORKER_PORT}/internal/egress-check`;
   let result = null;
@@ -295,6 +308,7 @@ async function verifyEgress({ id, token, confSha, changes, summary }) {
   const base = {
     config: id,
     confSha,
+    dns: dns ? { servers: dns.servers, dockerEmbedded: dns.dockerEmbedded, summary: dns.summary } : null,
     hostIp,
     changes: describeChanges(changes),
     endpoint: summary.endpoint,
@@ -305,6 +319,13 @@ async function verifyEgress({ id, token, confSha, changes, summary }) {
   let status;
   if (!result?.ip) {
     status = { ...base, state: 'unknown', error: error || 'the egress check did not answer' };
+  } else if (dns && dns.dockerEmbedded) {
+    status = {
+      ...base,
+      state: 'dns-leak',
+      ip: result.ip,
+      error: 'the worker resolves names through Docker 127.0.0.11, which answers from the host network',
+    };
   } else if (hostIp && result.ip === hostIp) {
     status = {
       ...base,
@@ -319,7 +340,7 @@ async function verifyEgress({ id, token, confSha, changes, summary }) {
 
   await fsp.mkdir(config.dataDir, { recursive: true });
   await fsp.writeFile(statusFile, `${JSON.stringify(status, null, 2)}\n`);
-  log(status.state === 'ok' ? 'egress_verified' : status.state === 'leak' ? 'egress_leak_detected' : 'egress_check_unknown', {
+  log(status.state === 'ok' ? 'egress_verified' : status.state === 'leak' ? 'egress_leak_detected' : status.state === 'dns-leak' ? 'dns_leak_detected' : 'egress_check_unknown', {
     config: id,
     ip: status.ip,
     hostIp,
@@ -411,7 +432,9 @@ async function reconcile(docker, ctx) {
         await fsp.mkdir(wgDir, { recursive: true });
         await fsp.writeFile(path.join(wgDir, `${id}.conf`), normalised, { mode: 0o600 });
         confSha = crypto.createHash('sha256').update(normalised).digest('hex').slice(0, 16);
-        ctx.normalised.set(id, { rawSha, confSha, summary, changes });
+        const dnsServers = chooseDnsServers({ confText: normalised, envValue: process.env.XSAFE_DNS_SERVERS });
+        ctx.normalised.set(id, { rawSha, confSha, summary, changes, dnsServers });
+        log('dns_configured', { config: id, servers: dnsServers, summary: describeDns(dnsServers) });
 
         if (changes.length) {
           log('config_normalised', { config: id, changes: describeChanges(changes), removedLines: changes.length });
@@ -431,6 +454,7 @@ async function reconcile(docker, ctx) {
         network: ctx.network,
         confSha,
       });
+      const dnsServers = ctx.normalised.get(id).dnsServers;
       await ensureWorker(docker, {
         id,
         egressName: egress.name,
@@ -438,6 +462,7 @@ async function reconcile(docker, ctx) {
         token: ctx.token,
         egressSha: confSha,
         image: ctx.workerImage,
+        dnsServers,
       });
       await verifyEgress({ id, token: ctx.token, confSha, changes, summary });
       ctx.gate.recordSuccess(id);

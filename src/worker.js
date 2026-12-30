@@ -10,6 +10,7 @@ import { mountEngine } from './uv.js';
 import { attachWisp } from './wisp.js';
 import { isSessionHash, safeEqual } from './util.js';
 import { CookieJar } from './cookies.js';
+import { readResolvServers, hasDockerResolver, describeDns } from './dns.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(here, '..', 'public');
@@ -123,6 +124,39 @@ export function createWorkerApp({ configId, store, base, internalToken = '', log
     res.status(502).json({ ok: false, error: 'egress check could not reach an IP echo service' });
   });
 
+  const resolvFile = process.env.XSAFE_RESOLV_CONF || '/etc/resolv.conf';
+
+  internal.get('/dns-status', (req, res) => {
+    const servers = readResolvServers(resolvFile);
+    res.json({
+      config: configId,
+      servers,
+      dockerEmbedded: hasDockerResolver(servers),
+      summary: describeDns(servers),
+    });
+  });
+
+  // Proof rather than assumption: which resolver answered, and what it said.
+  internal.post('/dns-check', async (req, res) => {
+    const name = typeof req.body?.name === 'string' && req.body.name ? req.body.name : 'example.com';
+    const servers = readResolvServers(resolvFile);
+    const started = Date.now();
+    try {
+      const dns = await import('node:dns');
+      const addresses = await dns.promises.resolve4(name);
+      res.json({
+        config: configId,
+        name,
+        addresses,
+        servers,
+        dockerEmbedded: hasDockerResolver(servers),
+        ms: Date.now() - started,
+      });
+    } catch (err) {
+      res.status(502).json({ config: configId, name, error: err.message, servers, ms: Date.now() - started });
+    }
+  });
+
   app.use('/internal', requireInternal, internal);
   app.use(`${base}/internal`, requireInternal, internal);
 
@@ -211,6 +245,22 @@ export function createWorkerApp({ configId, store, base, internalToken = '', log
 export async function startWorker() {
   const configId = config.configId;
   if (!configId) throw new Error('XSAFE_CONFIG is required when XSAFE_ROLE=worker');
+
+  // Fail closed: a tunnelled worker that still resolves through Docker's
+  // embedded resolver would leak every hostname to the host network while
+  // looking perfectly healthy. Refusing to start is the only safe answer.
+  const resolvFile = process.env.XSAFE_RESOLV_CONF || '/etc/resolv.conf';
+  const resolvers = readResolvServers(resolvFile);
+  if (hasDockerResolver(resolvers)) {
+    logEvent('dns_leak_risk', {
+      config: configId,
+      resolvFile,
+      servers: resolvers,
+      fix: 'the worker resolves through Docker 127.0.0.11, which answers from the host namespace. Start it through the image entrypoint with XSAFE_DNS_SERVERS set so the resolver list points inside the tunnel.',
+    });
+    process.exit(1);
+  }
+  logEvent('dns_configured', { config: configId, servers: resolvers, summary: describeDns(resolvers) });
 
   const store = await new SessionStore({ dir: config.dataDir, config: configId, log: logEvent }).load();
   const internalToken = config.internalToken || readInternalToken(config.internalTokenFile);

@@ -47,6 +47,27 @@ prepare_data() {
 	done
 }
 
+# A worker shares the egress container's network namespace, so a resolver IP
+# that is not Docker's embedded one is reached through the tunnel by routing.
+# Docker's 127.0.0.11 is answered from the host's namespace with the host's
+# resolvers, which leaks every hostname and returns the local filter's answers.
+configure_dns() {
+	[ "${XSAFE_ROLE:-}" = "worker" ] || return 0
+	[ -n "${XSAFE_DNS_SERVERS:-}" ] || return 0
+	RESOLV="${XSAFE_RESOLV_CONF:-/etc/resolv.conf}"
+	CONTENT=""
+	for server in $XSAFE_DNS_SERVERS; do
+		CONTENT="${CONTENT}nameserver ${server}
+"
+	done
+	# Written in place: resolv.conf is a bind mount, so rename would fail.
+	if printf '%soptions timeout:2 attempts:1 single-request\n' "$CONTENT" > "$RESOLV" 2>/dev/null; then
+		echo "xsafe: dns via ${XSAFE_DNS_SERVERS} (inside the tunnel)" >&2
+	else
+		echo "xsafe: warning: could not write $RESOLV; the worker will refuse to start if it still points at Docker's resolver" >&2
+	fi
+}
+
 # gosu replaces supplementary groups with the target user's, so a GID passed in
 # with group_add would be dropped. Make it a real group membership instead.
 # A provisioner with a socket but no gid is the failure that took three rounds
@@ -69,6 +90,9 @@ join_docker_group() {
 }
 
 check_docker_gid
+# Runs for every uid: with XSAFE_RESOLV_CONF pointing somewhere writable this is
+# harmless, and it keeps the DNS rewrite testable without privileges.
+configure_dns
 
 if [ "$(id -u)" = "0" ]; then
 	prepare_data
