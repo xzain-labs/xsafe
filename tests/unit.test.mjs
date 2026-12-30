@@ -17,6 +17,23 @@ import {
 import { SessionStore } from '../src/store.js';
 import { listConfigs } from '../src/router.js';
 import { CookieJar, domainMatches, pathMatches } from '../src/cookies.js';
+import { normaliseConfig, summariseConfig, isFullTunnel, describeChanges } from '../src/wireguard.js';
+
+const PROTON_CONF = `[Interface]
+PostUp = ip rule add to 1.1.1.1 lookup main prio 4998
+PostUp = ip rule add to 1.0.0.1 lookup main prio 4998
+PostDown = ip rule del to 1.1.1.1 lookup main prio 4998
+PostDown = ip rule del to 1.0.0.1 lookup main prio 4998
+MTU = 1280
+Table = 51820
+PrivateKey = REDACTEDPRIVATEKEY=
+Address = 10.2.0.2/32, 2a07:b944::2:2/128
+[Peer]
+PublicKey = REDACTEDPUBLICKEY=
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 185.236.200.242:51820
+PersistentKeepalive = 25
+`;
 import { uvConfigScript } from '../src/uv.js';
 
 function tmpDir(name) {
@@ -172,4 +189,41 @@ test('expired cookies are pruned and replaced by name', () => {
 
   jar.set({ name: 'gone', value: 'x', domain: 'example.com', path: '/', expires: '2000-01-01T00:00:00.000Z' });
   assert.equal(jar.matching('https://example.com/').some((c) => c.name === 'gone'), false);
+});
+
+test('a Proton config with Table = 51820 is normalised so routes land in main', () => {
+  const { text, changes } = normaliseConfig(PROTON_CONF);
+  assert.equal(/^\s*Table\s*=/im.test(text), false, 'Table must be gone');
+  assert.equal(/ip\s+rule/.test(text), false, 'ip rule hooks must be gone');
+  assert.equal(/lookup main/.test(text), false, 'nothing may route around the tunnel');
+  assert.match(text, /AllowedIPs = 0\.0\.0\.0\/0, ::\/0/);
+  assert.match(text, /MTU = 1280/);
+  assert.match(text, /Address = 10\.2\.0\.2\/32/);
+  assert.match(text, /Endpoint = 185\.236\.200\.242:51820/);
+  assert.match(text, /PersistentKeepalive = 25/);
+
+  // One routing table decision: main, via the tunnel, for all traffic.
+  const summary = summariseConfig(text);
+  assert.equal(summary.table, '');
+  assert.equal(isFullTunnel(summary), true);
+  assert.equal(summary.endpoint, '185.236.200.242:51820');
+  assert.match(describeChanges(changes), /custom routing table removed/);
+  assert.match(describeChanges(changes), /route around the tunnel/);
+});
+
+test('normalisation is idempotent and leaves clean configs alone', () => {
+  const clean = `[Interface]\nPrivateKey = k=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p=\nAllowedIPs = 0.0.0.0/0\nEndpoint = 1.2.3.4:51820\n`;
+  const once = normaliseConfig(clean);
+  assert.equal(once.text, clean);
+  assert.deepEqual(once.changes, []);
+
+  const twice = normaliseConfig(normaliseConfig(PROTON_CONF).text);
+  assert.deepEqual(twice.changes, []);
+  assert.equal(twice.text, normaliseConfig(PROTON_CONF).text);
+});
+
+test('a split-tunnel config is not mistaken for a full tunnel', () => {
+  const split = `[Interface]\nPrivateKey = k=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p=\nAllowedIPs = 10.0.0.0/24\nEndpoint = 1.2.3.4:51820\n`;
+  assert.equal(isFullTunnel(summariseConfig(split)), false);
+  assert.equal(isFullTunnel(summariseConfig(normaliseConfig(PROTON_CONF).text)), true);
 });

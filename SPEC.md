@@ -143,6 +143,48 @@ This is the biggest gap between "the session URL works in any browser" and what 
 - DNS resolves inside the tunnel, so the destination resolver is the VPN's, not the host ISP's. The quality check is a DNS-leak test run inside a session: `dnsleaktest.com` must show the config's resolver and IP.
 - `POST /api/egress/check` fetches an IP echo service from inside the app process, i.e. through the tunnel, and returns the observed IP, country and ASN. The dashboard shows it as a pass/fail against the config's expected values from `configs.json`.
 
+### 6.1 Provider configs that pin a routing table
+
+Proton ships client configs shaped like this:
+
+```ini
+[Interface]
+PostUp = ip rule add to 1.1.1.1 lookup main prio 4998
+PostUp = ip rule add to 1.0.0.1 lookup main prio 4998
+MTU = 1280
+Table = 51820
+Address = 10.2.0.2/32, 2a07:b944::2:2/128
+[Peer]
+AllowedIPs = 0.0.0.0/0, ::/0
+Endpoint = 185.236.200.242:51820
+```
+
+`Table = 51820` makes `wg-quick` install its routes into table 51820, and the `ip rule` hooks send DNS to 1.1.1.1 / 1.0.0.1 through the main table. That pairing only works inside Proton's own app, which adds the matching `ip rule` entries. Under plain `wg-quick` nothing points at table 51820, so the container keeps using its default route and **egresses from the host** — the worst failure mode, because pages load and the only symptom is an egress IP that is the server's own.
+
+**Earlier versions of this spec did not handle this class of config.** The provisioner mounted the file as-is; a Proton config of this shape would have looked healthy and leaked.
+
+What the provisioner does now (`src/wireguard.js`), before any container is created:
+
+1. **Drops `Table =`** so `wg-quick` installs the default route in `main`. One routing table, the same on every provider variant.
+2. **Drops `PostUp`/`PostDown`/`PreUp`/`PreDown` lines that call `ip rule`, `ip route`, `iptables` or `nft`.** Provider-app glue; in our namespace it would route DNS around the tunnel, which is a leak by construction. Nothing is allowed to route around the tunnel.
+3. **Keeps** `Address`, `MTU`, `PrivateKey`, `Peer` fields, `PersistentKeepalive` — everything that defines the tunnel itself.
+4. Writes the result to `<data>/wg/<config>.conf` (mode 0600) and mounts *that* into the egress container. The original file is never mounted and never modified. The container's config hash comes from the normalised text, so editing the original re-provisions.
+5. Logs `config_normalised` with what was removed, and `config_not_full_tunnel` when `AllowedIPs` does not claim `0.0.0.0/0`.
+
+DNS: Docker's embedded resolver (127.0.0.11) lives inside the shared namespace and forwards through the container's routes, so queries leave through the tunnel. No provider DNS hook is needed, and none of the bypass rules survive to send them elsewhere.
+
+**The tunnel is never assumed to be up.** After the worker starts, the provisioner calls the worker's own `POST /internal/egress-check` — the worker lives in the egress container's namespace, so the answer is that config's real exit — and compares it with the host's public IP, measured from the provisioner's namespace:
+
+| Result | Status | Meaning |
+| --- | --- | --- |
+| IP differs from the host | `ok` | tunnel carries traffic |
+| IP equals the host | `leak` | config is not active; reported as a failure, dashboard shows red |
+| no answer | `unknown` | tunnel or worker not ready; also a failure, not a pass |
+
+Status is written to `<data>/egress-<config>.json` and surfaced in the dashboard per config, with the normalisation note next to it. A verification is cached for 10 minutes per config hash so the poll loop does not hammer the IP services.
+
+Regression cover: unit tests feed exactly this Proton shape and assert that `Table` is gone, no `ip rule`/`lookup main` survives, `AllowedIPs`, `MTU`, `Address` and `Endpoint` are intact, that normalisation is idempotent, and that a split-tunnel config is not mistaken for a full tunnel.
+
 ## 7. Security model
 
 - **Session hash = bearer token.** Possession is authority. The hash is not guessable (128 bits) and is not derived from anything. Logs show the first 6 characters only.
@@ -208,6 +250,7 @@ Per-session timeline, per-host latency, error rates by status class, session com
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
 | Fingerprinting sites reject the proxy | product looks broken on some sites | document the class-wide ceiling, test list in §9, per-site notes in the dashboard |
+| Provider configs that pin a routing table (Proton `Table = 51820`) egress from the host while looking healthy | silent leak, wrong exit IP | normalised before mount, and every config is verified from inside its namespace against the host IP (§6.1) |
 | Wisp is raw TCP | abuse, SSRF-ish reach | §8.5 before public exposure |
 | Cookie/storage gap until §8.1–8.2 | session not portable across browsers | stated plainly in the UI until closed |
 | One app per config | memory cost | §8.4 |

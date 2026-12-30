@@ -258,6 +258,15 @@ main {
   word-break: break-word;
 }
 
+.ok-text {
+  color: var(--ok);
+}
+
+.bad-text {
+  color: var(--bad);
+  font-weight: 600;
+}
+
 .check.pass {
   color: var(--ok);
 }

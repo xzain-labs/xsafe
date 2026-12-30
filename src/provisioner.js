@@ -6,6 +6,7 @@ import Docker from 'dockerode';
 
 import { config } from './env.js';
 import { slugify, isConfigId } from './util.js';
+import { normaliseConfig, describeChanges, summariseConfig, isFullTunnel } from './wireguard.js';
 
 const POLL_MS = Math.max(2, Number(process.env.XSAFE_POLL_SECONDS || 5)) * 1000;
 const NETWORK = process.env.XSAFE_NETWORK || 'xsafe';
@@ -92,13 +93,13 @@ async function hostPaths(docker) {
   return found;
 }
 
-async function ensureEgress(docker, { id, file, hostConfigs, network, confSha }) {
+async function ensureEgress(docker, { id, hostConfigFile, network, confSha }) {
   const name = `xsafe-egress-${id}`;
   const existing = await findContainer(docker, name);
   if (existing) {
     if (existing.Labels?.['xsafe.conf-sha'] === confSha) {
       await ensureRunning(docker, name);
-      return name;
+      return { name, created: false };
     }
     log('egress_reconfigured', { name, reason: 'config file changed' });
     await removeContainer(docker, name);
@@ -110,7 +111,7 @@ async function ensureEgress(docker, { id, file, hostConfigs, network, confSha })
     Labels: labels({ 'xsafe.role': 'egress', 'xsafe.config': id, 'xsafe.conf-sha': confSha }),
     Env: ['PUID=1000', 'PGID=1000', 'TZ=Etc/UTC'],
     HostConfig: {
-      Binds: [`${hostConfigs}/${file}:/config/wg_confs/wg0.conf:ro`],
+      Binds: [`${hostConfigFile}:/config/wg_confs/wg0.conf:ro`],
       CapAdd: ['NET_ADMIN', 'SYS_MODULE'],
       Sysctls: { 'net.ipv4.conf.all.src_valid_mark': '1' },
       RestartPolicy: { Name: 'unless-stopped' },
@@ -119,7 +120,7 @@ async function ensureEgress(docker, { id, file, hostConfigs, network, confSha })
   });
   await container.start();
   log('egress_created', { name, config: id });
-  return name;
+  return { name, created: true };
 }
 
 async function ensureWorker(docker, { id, egressName, hostData, token, egressSha }) {
@@ -156,6 +157,102 @@ async function ensureWorker(docker, { id, egressName, hostData, token, egressSha
   return name;
 }
 
+let cachedHostIp = { ip: '', at: 0 };
+
+/** The host's own public IP, measured from the provisioner's namespace. */
+async function hostEgressIp() {
+  if (cachedHostIp.ip && Date.now() - cachedHostIp.at < 5 * 60 * 1000) return cachedHostIp.ip;
+  for (const url of ['https://api.ipify.org?format=json', 'https://ipinfo.io/json']) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(8000) });
+      if (!response.ok) continue;
+      const body = await response.json();
+      if (body.ip) {
+        cachedHostIp = { ip: body.ip, at: Date.now() };
+        return body.ip;
+      }
+    } catch {
+      /* try the next source */
+    }
+  }
+  return '';
+}
+
+/**
+ * Never trust that the tunnel carries traffic. Ask the worker, which lives in
+ * the egress container's namespace, what IP it egresses from, and compare it
+ * with the host's. Equal means the config is not active.
+ */
+async function verifyEgress({ id, token, confSha, changes, summary }) {
+  const statusFile = path.join(config.dataDir, `egress-${id}.json`);
+  let previous = null;
+  try {
+    previous = JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+  } catch {
+    previous = null;
+  }
+  const fresh = previous && previous.confSha === confSha && Date.now() - new Date(previous.checkedAt).getTime() < 10 * 60 * 1000;
+  if (fresh && previous.state === 'ok') return previous;
+
+  const hostIp = await hostEgressIp();
+  const url = `http://xsafe-egress-${id}:${WORKER_PORT}/internal/egress-check`;
+  let result = null;
+  let error = '';
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'x-xsafe-internal': token, 'content-type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(9000),
+      });
+      if (response.ok) {
+        result = await response.json();
+        break;
+      }
+      error = `HTTP ${response.status}`;
+    } catch (err) {
+      error = err.message;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+  }
+
+  const base = {
+    config: id,
+    confSha,
+    hostIp,
+    changes: describeChanges(changes),
+    endpoint: summary.endpoint,
+    allowedIps: summary.allowedIps,
+    checkedAt: new Date().toISOString(),
+  };
+
+  let status;
+  if (!result?.ip) {
+    status = { ...base, state: 'unknown', error: error || 'the egress check did not answer' };
+  } else if (hostIp && result.ip === hostIp) {
+    status = {
+      ...base,
+      state: 'leak',
+      ip: result.ip,
+      country: result.country || '',
+      error: 'egress IP equals the host IP: the tunnel is not carrying traffic',
+    };
+  } else {
+    status = { ...base, state: 'ok', ip: result.ip, country: result.country || '', org: result.org || '' };
+  }
+
+  await fsp.mkdir(config.dataDir, { recursive: true });
+  await fsp.writeFile(statusFile, `${JSON.stringify(status, null, 2)}\n`);
+  log(status.state === 'ok' ? 'egress_verified' : status.state === 'leak' ? 'egress_leak_detected' : 'egress_check_unknown', {
+    config: id,
+    ip: status.ip,
+    hostIp,
+    error: status.error,
+  });
+  return status;
+}
+
 async function prune(docker, keepIds) {
   const list = await docker.listContainers({ all: true, filters: { label: ['xsafe.managed=true'] } });
   for (const entry of list) {
@@ -184,21 +281,38 @@ async function reconcile(docker, ctx) {
     }
     keep.add(id);
     try {
-      const confSha = sha256File(path.join(config.configsDir, file));
-      const egressName = await ensureEgress(docker, {
+      // Normalise before anything runs: Proton configs that pin a routing table
+      // silently egress from the host otherwise (SPEC §6.1).
+      const original = fs.readFileSync(path.join(config.configsDir, file), 'utf8');
+      const { text: normalised, changes } = normaliseConfig(original);
+      const summary = summariseConfig(normalised);
+      const wgDir = path.join(config.dataDir, 'wg');
+      await fsp.mkdir(wgDir, { recursive: true });
+      const normalisedFile = path.join(wgDir, `${id}.conf`);
+      await fsp.writeFile(normalisedFile, normalised, { mode: 0o600 });
+      const confSha = crypto.createHash('sha256').update(normalised).digest('hex').slice(0, 16);
+
+      if (changes.length) {
+        log('config_normalised', { config: id, changes: describeChanges(changes), removedLines: changes.length });
+      }
+      if (!isFullTunnel(summary)) {
+        log('config_not_full_tunnel', { config: id, allowedIps: summary.allowedIps });
+      }
+
+      const egress = await ensureEgress(docker, {
         id,
-        file,
-        hostConfigs: ctx.hostConfigs,
+        hostConfigFile: `${ctx.hostData}/wg/${id}.conf`,
         network: ctx.network,
         confSha,
       });
       await ensureWorker(docker, {
         id,
-        egressName,
+        egressName: egress.name,
         hostData: ctx.hostData,
         token: ctx.token,
         egressSha: confSha,
       });
+      await verifyEgress({ id, token: ctx.token, confSha, changes, summary });
     } catch (err) {
       log('config_failed', { config: id, error: err.message });
     }

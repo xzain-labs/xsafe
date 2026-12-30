@@ -103,6 +103,18 @@ function renderConfigs(configs) {
         <div class="row"><span>worker</span><span>${cfg.online ? 'online' : 'offline'}</span></div>
         <div class="row"><span>sessions</span><span>${cfg.sessionCount}</span></div>
         <div class="row"><span>expected IP</span><span class="mono">${cfg.expectIp || '—'}</span></div>
+        ${
+          cfg.egress
+            ? `<div class="row"><span>egress check</span><span class="${cfg.egress.state === 'ok' ? 'ok-text' : 'bad-text'}">${
+                cfg.egress.state === 'ok'
+                  ? `${cfg.egress.ip || '—'} ${cfg.egress.country || ''}`
+                  : cfg.egress.state === 'leak'
+                    ? 'LEAK — egress equals host IP'
+                    : 'not verified'
+              }</span></div>
+              ${cfg.egress.changes ? `<div class="row"><span>normalised</span><span>${cfg.egress.changes}</span></div>` : ''}`
+            : ''
+        }
         ${cfg.online ? '' : `<div class="row"><span>error</span><span>${cfg.error || ''}</span></div>`}
         <div class="check" id="check-${cfg.id}"></div>
         <button class="ghost" data-action="check" data-config="${cfg.id}">Check egress IP</button>

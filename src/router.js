@@ -73,6 +73,15 @@ function resolveWorker(configId) {
   return workerUrl(configId);
 }
 
+/** Provisioner-written egress status: ok / leak / unknown. */
+export function readEgressStatus(configId, dataDir = config.dataDir) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dataDir, `egress-${configId}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 async function callWorker(configId, pathname, { method = 'GET', body, token, timeoutMs = 2500 } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -168,6 +177,7 @@ export async function startRouter() {
         ]);
         health.push({
           ...cfg,
+          egress: cfg.kind === 'direct' ? null : readEgressStatus(cfg.id),
           online: Boolean(summary.ok),
           error: summary.ok ? '' : summary.error || `HTTP ${summary.status}`,
           sessionCount: summary.json?.sessions?.length ?? 0,
