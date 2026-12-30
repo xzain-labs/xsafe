@@ -147,6 +147,30 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
     assert.equal(detail.session.history[0].path, '/?q=instinct');
   });
 
+  await t.test('cookies are stored server-side per session', async () => {
+    const store = await fetch(`${origin}/us-21/${hash}/_cookies`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        url: 'https://example.com/login',
+        setCookie: ['sid=abc123; Path=/; Domain=example.com; HttpOnly'],
+      }),
+    });
+    assert.equal(store.status, 200);
+
+    const forUrl = await (await fetch(`${origin}/us-21/${hash}/_cookies?url=${encodeURIComponent('https://example.com/x')}`)).json();
+    assert.equal(forUrl.header, 'sid=abc123');
+    assert.equal(forUrl.cookies[0].httpOnly, true);
+
+    const otherSite = await (await fetch(`${origin}/us-21/${hash}/_cookies?url=${encodeURIComponent('https://other.test/')}`)).json();
+    assert.equal(otherSite.header, '');
+
+    const cleared = await fetch(`${origin}/us-21/${hash}/_cookies`, { method: 'DELETE' });
+    assert.equal(cleared.status, 204);
+    const empty = await (await fetch(`${origin}/us-21/${hash}/_cookies`)).json();
+    assert.deepEqual(empty.cookies, []);
+  });
+
   await t.test('unknown sessions and configs are refused', async () => {
     const unknownSession = await fetch(`${origin}/us-21/${'z'.repeat(26)}/example.com`);
     assert.equal(unknownSession.status, 404);

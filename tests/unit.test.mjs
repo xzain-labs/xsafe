@@ -16,6 +16,7 @@ import {
 } from '../src/util.js';
 import { SessionStore } from '../src/store.js';
 import { listConfigs } from '../src/router.js';
+import { CookieJar, domainMatches, pathMatches } from '../src/cookies.js';
 import { uvConfigScript } from '../src/uv.js';
 
 function tmpDir(name) {
@@ -70,6 +71,8 @@ test('per-session ultraviolet config carries config and session', () => {
   assert.match(script, /prefix: "\/us-21\/a{26}\/service\/"/);
   assert.match(script, /handler: "\/us-21\/a{26}\/uv\/uv.handler.js"/);
   assert.match(script, /sw: "\/us-21\/a{26}\/uv\/uv.sw.js"/);
+  assert.match(script, /construct: function \(core\)/);
+  assert.match(script, /_cookies/);
 });
 
 test('config discovery reads the configs directory and its metadata', async () => {
@@ -134,4 +137,41 @@ test('history is bounded so one noisy session cannot grow forever', async () => 
   }
   assert.equal(store.get(session.hash).history.length, 500);
   await store.close();
+});
+
+test('cookie jar follows domain, path and secure rules', () => {
+  assert.equal(domainMatches('www.example.com', '.example.com'), true);
+  assert.equal(domainMatches('example.com', 'example.com'), true);
+  assert.equal(domainMatches('badexample.com', 'example.com'), false);
+  assert.equal(pathMatches('/a/b', '/a'), true);
+  assert.equal(pathMatches('/ab', '/a'), false);
+
+  const jar = CookieJar.from([]);
+  jar.set({ name: 'a', value: '1', domain: 'example.com', path: '/' });
+  jar.set({ name: 'b', value: '2', domain: 'example.com', path: '/admin' });
+  jar.set({ name: 'c', value: '3', domain: 'example.com', path: '/', secure: true });
+
+  assert.deepEqual(jar.matching('https://example.com/').map((c) => c.name).sort(), ['a', 'c']);
+  assert.deepEqual(jar.matching('http://example.com/').map((c) => c.name), ['a']);
+  assert.deepEqual(jar.matching('https://example.com/admin/x').map((c) => c.name).sort(), ['a', 'b', 'c']);
+  assert.equal(jar.header('http://example.com/'), 'a=1');
+});
+
+test('set-cookie headers land in the jar and replay as a Cookie header', () => {
+  const jar = CookieJar.from([]);
+  jar.addSetCookie(['sid=abc123; Path=/; HttpOnly; SameSite=Lax', 'theme=dark; Path=/; Max-Age=3600'], 'https://example.com/login');
+  assert.equal(jar.size, 2);
+  assert.equal(jar.header('https://example.com/'), 'sid=abc123; theme=dark');
+  assert.equal(jar.toJSON().find((c) => c.name === 'sid').httpOnly, true);
+});
+
+test('expired cookies are pruned and replaced by name', () => {
+  const jar = CookieJar.from([]);
+  jar.set({ name: 'sid', value: 'old', domain: 'example.com', path: '/' });
+  jar.set({ name: 'sid', value: 'new', domain: 'example.com', path: '/' });
+  assert.equal(jar.size, 1);
+  assert.equal(jar.header('https://example.com/'), 'sid=new');
+
+  jar.set({ name: 'gone', value: 'x', domain: 'example.com', path: '/', expires: '2000-01-01T00:00:00.000Z' });
+  assert.equal(jar.matching('https://example.com/').some((c) => c.name === 'gone'), false);
 });

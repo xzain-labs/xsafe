@@ -18,6 +18,7 @@ function emptySession({ config, hash, label }) {
     stats: { requests: 0, connects: 0, bytesUp: 0, bytesDown: 0 },
     hosts: {},
     history: [],
+    cookies: [],
   };
 }
 
@@ -28,6 +29,7 @@ function normalise(session, config) {
   merged.stats = { ...base.stats, ...(session.stats || {}) };
   merged.hosts = session.hosts && typeof session.hosts === 'object' ? session.hosts : {};
   merged.history = Array.isArray(session.history) ? session.history : [];
+  merged.cookies = Array.isArray(session.cookies) ? session.cookies : [];
   merged.revoked = Boolean(session.revoked);
   return merged;
 }
@@ -159,6 +161,15 @@ export class SessionStore {
     this._countHost(session, host);
     this._schedule();
     return session;
+  }
+
+  setCookies(hash, cookies) {
+    const session = this.get(hash);
+    if (!session) return null;
+    session.cookies = (Array.isArray(cookies) ? cookies : []).slice(-500);
+    session.lastSeenAt = nowIso();
+    this._schedule();
+    return session.cookies;
   }
 
   summary() {

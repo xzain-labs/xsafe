@@ -156,7 +156,7 @@ Ultraviolet's service worker accepts a config hook: `uv.sw.js` calls `this.confi
 2. `RemoteCookieJar` implements `db()`, `get()`, `set()`, `delete()`, `serialize()` against `GET/PUT /api/sessions/:hash/cookies`.
 3. Server side: a per-session jar keyed by (domain, path, name), with the usual RFC 6265 matching rules; `Set-Cookie` parsing stays in the worker, the server stores the parsed result.
 
-Result: the same session hash in a different browser is already logged in, because the cookies never lived in the browser. The MVP's per-scope jar is the fallback when the API is unreachable.
+Status: the jar itself is built and tested — `src/cookies.js` (domain/path/secure matching, Set-Cookie parsing, expiry pruning, replace-by-key) plus the session-scoped endpoints `GET/POST/DELETE /<config>/<session>/_cookies`, with unit and integration coverage. The service-worker side (`construct` → `core.cookie`, using `db()`, `getCookies()`, `setCookies()`, `serialize()`) is written but **switched off**: enabling it made proxied pages stop rendering in the end-to-end run, so it ships disabled until the Ultraviolet cookie surface is verified against a real page. Until then the per-scope browser jar is what serves requests.
 
 ### 8.2 Server-side localStorage mirror
 

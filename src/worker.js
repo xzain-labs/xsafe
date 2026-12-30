@@ -9,6 +9,7 @@ import { SessionStore, readInternalToken } from './store.js';
 import { mountEngine } from './uv.js';
 import { attachWisp } from './wisp.js';
 import { isSessionHash, safeEqual, hostOf } from './util.js';
+import { CookieJar } from './cookies.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(here, '..', 'public');
@@ -154,6 +155,41 @@ export async function startWorker() {
   app.post(`${base}/:session/_history`, (req, res) => {
     const url = typeof req.body?.url === 'string' ? req.body.url.slice(0, 2048) : '';
     if (url) store.addHistory(req.session.hash, { url, source: 'client' });
+    res.status(204).end();
+  });
+
+  // Server-side cookie jar for this session (SPEC §8.1). The session hash is
+  // the credential, exactly like the rest of the session routes.
+  app.get(`${base}/:session/_cookies`, (req, res) => {
+    const jar = CookieJar.from(store.get(req.session.hash).cookies);
+    const url = typeof req.query.url === 'string' ? req.query.url : '';
+    if (!url) return res.json({ cookies: jar.toJSON() });
+    let header = '';
+    try {
+      header = jar.header(url);
+    } catch {
+      return res.status(400).json({ error: 'bad url' });
+    }
+    res.json({ cookies: jar.matching(url), header });
+  });
+
+  app.post(`${base}/:session/_cookies`, (req, res) => {
+    const jar = CookieJar.from(store.get(req.session.hash).cookies);
+    const url = typeof req.body?.url === 'string' ? req.body.url : '';
+    if (Array.isArray(req.body?.setCookie) && url) {
+      try {
+        jar.addSetCookie(req.body.setCookie, url);
+      } catch {
+        return res.status(400).json({ error: 'bad set-cookie or url' });
+      }
+    }
+    for (const cookie of Array.isArray(req.body?.cookies) ? req.body.cookies : []) jar.set(cookie);
+    store.setCookies(req.session.hash, jar.toJSON());
+    res.json({ stored: jar.size });
+  });
+
+  app.delete(`${base}/:session/_cookies`, (req, res) => {
+    store.setCookies(req.session.hash, []);
     res.status(204).end();
   });
 
