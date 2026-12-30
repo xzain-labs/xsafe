@@ -73,11 +73,25 @@ check_docker_gid
 if [ "$(id -u)" = "0" ]; then
 	prepare_data
 	join_docker_group
+	# The membership above only helps if the process that ends up running has
+	# it. gosu takes supplementary groups from /etc/group, so verify that is
+	# what /etc/group actually says, and say so if it is not.
+	if [ -n "${XSAFE_DOCKER_GID:-}" ]; then
+		case " $(id -G "$APP_USER" 2>/dev/null) " in
+			*" $XSAFE_DOCKER_GID "*) : ;;
+			*) echo "xsafe: warning: $APP_USER is not a member of group $XSAFE_DOCKER_GID, so $DOCKER_SOCKET will be unreadable" >&2 ;;
+		esac
+	fi
 	if [ ! -w "$DATA_DIR" ]; then
 		echo "xsafe: $DATA_DIR is still not writable after preparation. Check the mount and its permissions." >&2
 		exit 1
 	fi
-	exec gosu "$APP_USER:$APP_GROUP" "$@"
+	# No explicit group: `gosu user:group` replaces the supplementary set with
+	# nothing, which threw away the docker-group membership that was just set up
+	# (observed on a real box: Groups: empty while /etc/group listed the user).
+	# With just the user, gosu applies the user's groups from /etc/group, and
+	# node's primary group is already node, so nothing else changes.
+	exec gosu "$APP_USER" "$@"
 fi
 
 # Already unprivileged (docker run --user, or a rootless daemon): fail loudly

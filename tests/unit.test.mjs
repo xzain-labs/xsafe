@@ -249,7 +249,7 @@ test('the container entrypoint is valid sh, fixes /data and drops privileges', (
   execFileSync('sh', ['-n', scriptPath]);
   const script = fs.readFileSync(scriptPath, 'utf8');
 
-  assert.match(script, /exec gosu "\$APP_USER:\$APP_GROUP" "\$@"/);
+  assert.match(script, /exec gosu "\$APP_USER" "\$@"/);
   assert.match(script, /chown -R "\$APP_USER:\$APP_GROUP" "\$DATA_DIR"/);
   assert.match(script, /chmod 755 "\$DATA_DIR"/);
   assert.match(script, /\.internal-token/);
@@ -571,4 +571,38 @@ test('compose passes the docker gid into the provisioner environment, not just g
   // The assertion that would have caught the real bug: host-side interpolation
   // does not put the variable in the container's environment.
   assert.match(provisionerBlock, /environment:[\s\S]*XSAFE_DOCKER_GID:/);
+});
+
+test('the entrypoint never passes an explicit group to gosu', () => {
+  const script = fs.readFileSync(path.join(rootDir, 'deploy', 'entrypoint.sh'), 'utf8');
+  // `gosu user:group` wipes supplementary groups, which is how the docker
+  // group membership was lost on a real box while every file looked correct.
+  assert.match(script, /exec gosu "\$APP_USER" "\$@"/);
+  assert.doesNotMatch(script, /gosu "\$APP_USER:\$APP_GROUP"/);
+  // And it checks /etc/group actually lists the membership it relies on.
+  assert.match(script, /id -G "\$APP_USER"/);
+});
+
+test('process groups: the exec\'d process carries the configured supplementary gid', {
+  skip:
+    process.getuid && process.getuid() === 0
+      ? false
+      : 'needs root to exercise the privilege-drop path (run the suite as root to enable)',
+}, async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { execFileSync: exec } = await import('node:child_process');
+  // A group that exists and that the app user is a member of.
+  const groups = exec('id', ['-G', process.env.XSAFE_RUN_AS || 'node'], { encoding: 'utf8' }).trim().split(/\s+/);
+  const gid = groups[groups.length - 1];
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-groups-'));
+  const result = spawnSync(
+    'sh',
+    [path.join(rootDir, 'deploy', 'entrypoint.sh'), 'sh', '-c', 'grep ^Groups /proc/self/status'],
+    {
+      env: { ...process.env, XSAFE_DATA_DIR: dataDir, XSAFE_DOCKER_GID: gid },
+      encoding: 'utf8',
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`\\b${gid}\\b`), `expected gid ${gid} in the process groups`);
 });
