@@ -261,6 +261,11 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
     }
   }
 
+  // Media is decided before the request goes out: a media host must be asked
+  // for identity bytes, or a range refers to compressed bytes and the player's
+  // content-length and content-range no longer describe the media.
+  const mediaTarget = isMediaTarget(target);
+
   const headers = {};
   for (const [name, value] of Object.entries(req.headers)) {
     const key = name.toLowerCase();
@@ -273,7 +278,7 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
     }
     headers[key] = value;
   }
-  headers['accept-encoding'] = 'gzip, deflate, br';
+  headers['accept-encoding'] = mediaTarget ? 'identity' : 'gzip, deflate, br';
   headers['user-agent'] = req.headers['user-agent'] || 'Mozilla/5.0 (X11; Linux x86_64) xsafe/0.1';
   const cookieHeader = jar.header(target);
   if (cookieHeader) headers.cookie = cookieHeader;
@@ -343,7 +348,7 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
   const tooLargeToRewrite = declaredLength > REWRITE_LIMIT;
   // A media host is never rewritten, whatever its content type says: a player's
   // bytes and its signed query string are the request.
-  const media = isMediaTarget(target);
+  const media = mediaTarget;
   const needsRewrite = !media && (isHtml || isCss || isJs || isManifest) && !tooLargeToRewrite;
   if (media) {
     for (const name of MEDIA_PASSTHROUGH_HEADERS) {

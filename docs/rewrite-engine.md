@@ -109,6 +109,12 @@ byte-for-byte query preservation, 206 with an exact `Content-Range`, an
 open-ended range, a HEAD, a redirect that keeps the signature, and an HTML
 response from a media host arriving unrewritten.
 
+A real CDN check, with the flag on: a Wikimedia `video/webm` (96,645,673 bytes)
+through the engine with `Range: bytes=0-65535` returned 206,
+`content-range: bytes 0-65535/96645673`, 65,536 bytes, byte-identical to the
+same range fetched directly. Media hosts are asked for `identity` bytes, so a
+range and its content-length describe the media rather than a gzip stream.
+
 The flag is prepared, not proven on YouTube. A real player needs an https
 origin on a real domain; that test has not been run.
 
