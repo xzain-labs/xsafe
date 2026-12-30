@@ -453,3 +453,28 @@ test('the entrypoint turns the docker gid into a real group membership', () => {
   assert.match(script, /groupadd -g "\$XSAFE_DOCKER_GID"/);
   assert.match(script, /usermod -aG/);
 });
+
+test('scripts the docs tell you to run carry the exec bit in git, not just on disk', (t) => {
+  let listing;
+  try {
+    listing = execFileSync('git', ['ls-files', '-s', 'scripts', 'deploy'], { cwd: rootDir, encoding: 'utf8' });
+  } catch {
+    return t.skip('not a git checkout');
+  }
+  const modes = {};
+  for (const line of listing.trim().split('\n')) {
+    const [meta, , , file] = line.split(/\s+/);
+    modes[file] = meta;
+  }
+  assert.equal(modes['scripts/up.sh'], '100755', 'scripts/up.sh must be executable in git');
+  assert.equal(modes['deploy/entrypoint.sh'], '100755', 'deploy/entrypoint.sh must be executable in git');
+
+  // Every tracked shell script must be executable; a fresh clone only keeps
+  // what git records, so this is the mode that matters.
+  for (const [file, mode] of Object.entries(modes)) {
+    if (file.endsWith('.sh')) assert.equal(mode, '100755', `${file} is tracked without the exec bit`);
+  }
+
+  const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
+  assert.match(readme, /\.\/scripts\/up\.sh/, 'README must call the script the way it is runnable');
+});
