@@ -1,8 +1,27 @@
-# Building xsafe (Blood) from source
+# xsafe (Blood): the arm64 binary, and building from source
 
-The binary is not in this repository. Build it on the machine that will run it: a
-prebuilt binary from another architecture fails with `Exec format error`, which is
-exactly what happened with the x86-64 build that was here before.
+## Run the binary that is already here
+
+`blood/xsafe-blood-linux-arm64` is a static aarch64 build. On ayat (Ampere arm64):
+
+```sh
+cd blood
+./xsafe-blood-linux-arm64
+# xsafe (blood): http on 127.0.0.1:8791, wisp on ws://127.0.0.1:8792/, engine at ./engine
+```
+
+It is ELF 64-bit LSB, ARM aarch64, statically linked, stripped, 1,095,296 bytes,
+sha256 `4e4211dbce7874451adcd839196783356247662bb9c83fb8d9fd75aa14dc7808`. `engine/` is
+committed next to it. Nothing needs to be installed to run it.
+
+The build was produced by cross-compiling from x86-64 with clang 18 + lld and an
+aarch64 musl sysroot, and checked by running it under qemu-aarch64. It has not been
+run on the target machine yet, so the first real test is Zain's.
+
+The rest of this file is how to build it yourself, which is the alternative path,
+not a requirement. A binary built for the wrong architecture fails with
+`Exec format error` — that is why the earlier x86-64 build was removed, and why
+every binary here carries its architecture in the filename.
 
 Pinned compiler: **blood 0.0.28**. Blood is pre-alpha and has no back-compatibility
 before 1.0, so a different version will not build this source.
@@ -17,7 +36,7 @@ before 1.0, so a different version will not build this source.
 | `blood test --engine vm` | x86-64 | `ok listed=0 picked=5 executed=5 passed=5 failed=0` |
 | `blood build -o xsafe-blood` | x86-64 | `ok: built xsafe.main -> xsafe-blood`, 13 s, 1,109,824 bytes |
 | running the built binary | x86-64 | `/health` 200, launcher 200, engine assets 200, per-session `uv.config.js` generated |
-| the same steps on **arm64** | not run | the arm64 build is unverified; the instructions below are the documented ones |
+| the same steps on **arm64** | not run | the committed arm64 binary was cross-compiled and checked under qemu; the native arm64 build below is unverified |
 
 Nothing in this file was written from memory: every command below either ran here
 (the x86-64 column) or comes from the pinned release's own assets.

@@ -1,45 +1,36 @@
-# xsafe (Blood build) — standalone spike
+# xsafe (Blood) — linux-arm64
 
-A single Blood binary that proxies a website through its own Wisp server, with the
-Ultraviolet browser client served from the `engine/` directory next to it.
-No Node, no npm, no JavaScript at runtime.
+A single static binary that proxies a website through its own Wisp server, with the
+Ultraviolet browser client served from the `engine/` directory next to it. No Node,
+no npm, no JavaScript at runtime, no glibc dependency (musl, statically linked).
 
-The binary is not in the repository: the one built so far is x86-64 and the target
-machine is arm64, so it cannot run there. Build it from `src/` on the machine that
-will run it; see `BUILD.md`.
+**This directory has the arm64 build.** `blood/xsafe-blood-linux-arm64` is the binary
+to run on ayat (Ampere arm64). Building from source is the alternative, not the
+requirement; see `BUILD.md`.
 
-## Run it
+## Run
 
 ```sh
 cd blood
-./xsafe-blood
+./xsafe-blood-linux-arm64
+# xsafe (blood): http on 127.0.0.1:8791, wisp on ws://127.0.0.1:8792/, engine at ./engine
 ```
 
-It prints:
-
-```
-xsafe (blood): http on 127.0.0.1:8791, wisp on ws://127.0.0.1:8792/, engine at ./engine
-```
-
-Both listeners are loopback-only. The engine path is resolved relative to the
-binary; set `XSAFE_ENGINE=/path/to/engine` to override.
-
-## Open a page
+Then, in another shell:
 
 ```sh
-curl -s http://127.0.0.1:8791/api/sessions/create
-# {"session":{"hash":"0123456789ab","config":"direct"}}
+curl -s http://127.0.0.1:8791/api/sessions/create     # -> {"session":{"hash":"...","config":"direct"}}
+# open http://127.0.0.1:8791/direct/<hash>/wikipedia.org in a browser
 ```
 
-Then open in a browser:
+`engine/` must stay next to the binary (or set `XSAFE_ENGINE=/path/to/engine`).
 
-```
-http://127.0.0.1:8791/direct/<hash>/wikipedia.org
-http://127.0.0.1:8791/direct/<hash>/www.youtube.com/watch?v=PY6Ia21IgxA
-```
+Both listeners bind 127.0.0.1 only. The ports are compiled in: `src/main.blood`
+(http 8791) and `src/wisp.blood` (wisp 8792). To expose it beyond loopback you need a
+build with those two numbers changed, or a local forwarder.
 
-The session hash is the credential and lives in memory, so a restart needs a new one.
-Deep links work: everything after `/<config>/<session>/` is the target site.
+Sessions live in memory, so a restart needs a new session hash. Deep links work:
+everything after `/<config>/<session>/` is the target site.
 
 ## Endpoints
 
@@ -58,3 +49,16 @@ Deep links work: everything after `/<config>/<session>/` is the target site.
 - Sessions are in memory only (no `data/` directory yet).
 - No ad blocker backend (`_blocker` endpoints), so the toolbar shows its defaults.
 - Server-side cookie jar is not implemented.
+
+## Build provenance
+
+- blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)
+- cross-compiled from x86-64 Linux with clang 18 + lld, `--target aarch64-unknown-linux-gnu`,
+  musl aarch64 sysroot (aarch64-linux-musl-cross), `-static`
+- `blood build --target aarch64-unknown-linux-gnu -o xsafe-blood`
+- verified: ELF 64-bit LSB, ARM aarch64, statically linked, no interpreter, stripped
+
+`blood/xsafe-blood-linux-arm64` sha256
+`4e4211dbce7874451adcd839196783356247662bb9c83fb8d9fd75aa14dc7808`, 1,095,296 bytes.
+The build was checked by running it under qemu-aarch64; it has not been run on the
+target machine yet.
