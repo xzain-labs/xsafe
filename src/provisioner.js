@@ -321,7 +321,13 @@ async function reconcile(docker, ctx) {
 }
 
 async function main() {
-  await fsp.mkdir(config.configsDir, { recursive: true });
+  // /configs is read-only input: never create or write it, and never die if it
+  // is missing or immutable.
+  try {
+    await fsp.access(config.configsDir, fs.constants.R_OK);
+  } catch {
+    log('configs_unreadable', { dir: config.configsDir, note: 'provisioning nothing until it is mounted' });
+  }
   await fsp.mkdir(config.dataDir, { recursive: true });
   const token = await ensureInternalToken();
 

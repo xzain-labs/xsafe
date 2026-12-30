@@ -235,10 +235,14 @@ test('the container entrypoint is valid sh, fixes /data and drops privileges', (
   const script = fs.readFileSync(scriptPath, 'utf8');
 
   assert.match(script, /exec gosu "\$APP_USER:\$APP_GROUP" "\$@"/);
-  assert.match(script, /chown -R "\$APP_USER:\$APP_GROUP" \/data/);
-  assert.match(script, /chmod 700 \/data/);
+  assert.match(script, /chown -R "\$APP_USER:\$APP_GROUP" "\$DATA_DIR"/);
+  assert.match(script, /chmod 700 "\$DATA_DIR"/);
   assert.match(script, /\.internal-token/);
   assert.match(script, /chmod 600/);
+
+  // /configs is a read-only mount: touching it aborts startup and loops.
+  assert.doesNotMatch(script, /(chmod|chown|mkdir)[^\n]*\/configs/);
+  assert.match(script, /Read-only|read-only/);
 
   const dockerfile = fs.readFileSync(path.join(import.meta.dirname, '..', 'Dockerfile'), 'utf8');
   assert.match(dockerfile, /ENTRYPOINT \["\/usr\/local\/bin\/xsafe-entrypoint"\]/);
@@ -257,4 +261,44 @@ test('only plain HTTP is published by default; HTTPS is opt-in', () => {
   const tls = fs.readFileSync(path.join(root, 'deploy', 'tls.yml'), 'utf8');
   assert.match(tls, /XSAFE_HTTPS_PORT:-443\}:443/);
   assert.match(tls, /XSAFE_BIND_IP/);
+});
+
+test('the provisioner never writes the read-only configs directory', () => {
+  const source = fs.readFileSync(path.join(import.meta.dirname, '..', 'src', 'provisioner.js'), 'utf8');
+  assert.doesNotMatch(source, /mkdir\(config\.configsDir/);
+  assert.match(source, /configs_unreadable/);
+});
+
+test('the entrypoint starts the app when its data dir is writable', () => {
+  const scriptPath = path.join(import.meta.dirname, '..', 'deploy', 'entrypoint.sh');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-entry-'));
+  const out = execFileSync('sh', [scriptPath, 'echo', 'started'], {
+    env: { ...process.env, XSAFE_DATA_DIR: dir },
+    encoding: 'utf8',
+  }).trim();
+  assert.equal(out, 'started');
+});
+
+test('the entrypoint refuses an unwritable data dir with one clear line', () => {
+  const scriptPath = path.join(import.meta.dirname, '..', 'deploy', 'entrypoint.sh');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-entry-ro-'));
+  fs.chmodSync(dir, 0o500);
+  try {
+    let failed = null;
+    try {
+      execFileSync('sh', [scriptPath, 'echo', 'should-not-run'], {
+        env: { ...process.env, XSAFE_DATA_DIR: dir },
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+    } catch (err) {
+      failed = err;
+    }
+    assert.ok(failed, 'expected the entrypoint to exit non-zero');
+    assert.equal(failed.status, 1);
+    assert.match(String(failed.stderr), /not writable by uid/);
+    assert.doesNotMatch(String(failed.stdout), /should-not-run/);
+  } finally {
+    fs.chmodSync(dir, 0o700);
+  }
 });
