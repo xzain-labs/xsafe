@@ -13,6 +13,13 @@ const splashTitle = splash?.querySelector('.splash-title');
 const splashNote = document.getElementById('splash-note');
 const reloadButton = document.getElementById('reload');
 const backButton = document.getElementById('back');
+const blockerGroup = document.getElementById('blocker');
+const blockerToggle = document.getElementById('blocker-toggle');
+const blockerLevels = document.getElementById('blocker-levels');
+const blockedCount = document.getElementById('blocked-count');
+const hideBar = document.getElementById('hide-bar');
+const showBar = document.getElementById('show-bar');
+const header = document.querySelector('header.bar');
 
 const wispUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${base}/${session}/wisp/`;
 const transportUrl = `${base}/${session}/epoxy/index.mjs`;
@@ -20,6 +27,12 @@ const transportUrl = `${base}/${session}/epoxy/index.mjs`;
 let connection = null;
 let lastReported = '';
 let lastAddress = '';
+
+const blockerEndpoint = `${base}/${session}/_blocker`;
+const BAR_HIDDEN_KEY = 'xsafe.bar.hidden';
+let blocker = { enabled: true, level: 'standard' };
+let blockerMeta = { levels: null, cosmetic: { standard: [], aggressive: [] } };
+let blockedTotal = 0;
 
 function setStatus(state, text) {
   if (statusDot) {
@@ -30,6 +43,8 @@ function setStatus(state, text) {
 }
 
 function fail(message) {
+  // A broken frame must never cost him the toolbar.
+  setBarHidden(false);
   setStatus('error', message);
   if (splash) splash.hidden = false;
   if (splashTitle) splashTitle.textContent = 'This session could not start';
@@ -128,6 +143,161 @@ function waitForStyledDocument(host) {
   }, 200);
 }
 
+/* ---------------------------------------------------------------- blocker */
+
+function levelCounts() {
+  const levels = blockerMeta.levels;
+  if (!levels) return '';
+  const standard = levels.standard;
+  const aggressive = levels.aggressive;
+  return (
+    `Standard blocks ${standard.domains} ad and tracking domains and hides ${standard.cosmetic} kinds of ad slot. ` +
+    `Aggressive adds ${aggressive.adds.domains} more domains (popunders, push nags, anti-adblock, social widgets) ` +
+    `and ${aggressive.adds.cosmetic} more cosmetic rules, which is why it can hide parts of a site that are not ads.`
+  );
+}
+
+function renderBlocker() {
+  if (blockerToggle) {
+    blockerToggle.textContent = blocker.enabled ? '\u{1F6E1}' : '\u{1F6E1}\u{FE0E}';
+    blockerToggle.setAttribute('aria-pressed', String(blocker.enabled));
+    blockerToggle.classList.toggle('off', !blocker.enabled);
+    blockerToggle.title = blocker.enabled
+      ? `Ad blocker: on, ${blocker.level}. Click to turn it off.`
+      : 'Ad blocker: off. Click to turn it on.';
+  }
+  for (const button of blockerLevels ? blockerLevels.querySelectorAll('.level') : []) {
+    const level = button.dataset.level;
+    button.classList.toggle('active', level === blocker.level);
+    button.disabled = !blocker.enabled;
+    const counts = blockerMeta.levels && blockerMeta.levels[level];
+    button.textContent = counts ? `${level === 'standard' ? 'Standard' : 'Aggressive'} ${counts.domains + counts.cosmetic}` : level;
+  }
+  if (blockerLevels) blockerLevels.title = levelCounts();
+  if (blockedCount) blockedCount.textContent = `${blockedTotal} blocked`;
+  if (blockerGroup) blockerGroup.classList.toggle('disabled', !blocker.enabled);
+}
+
+/** Cosmetic filtering: the selectors for the active level, inside the frame. */
+function applyCosmetic() {
+  const selectors = (blockerMeta.cosmetic && blockerMeta.cosmetic[blocker.level]) || [];
+  if (!blocker.enabled || !selectors.length) {
+    removeCosmetic();
+    return;
+  }
+  let doc;
+  try {
+    doc = frame.contentDocument;
+  } catch {
+    return; // not same-origin yet; the next load event retries
+  }
+  if (!doc || !doc.head) return;
+  let style = doc.getElementById('xsafe-cosmetic');
+  if (!style) {
+    style = doc.createElement('style');
+    style.id = 'xsafe-cosmetic';
+    doc.head.appendChild(style);
+  }
+  style.textContent = `${selectors.join(',\n')} { display: none !important; }`;
+}
+
+function removeCosmetic() {
+  try {
+    const style = frame.contentDocument?.getElementById('xsafe-cosmetic');
+    if (style) style.remove();
+  } catch {
+    /* not same-origin */
+  }
+}
+
+async function loadBlocker() {
+  try {
+    const response = await fetch(blockerEndpoint, { cache: 'no-store' });
+    if (!response.ok) return;
+    const body = await response.json();
+    blocker = { enabled: body.enabled !== false, level: body.level === 'aggressive' ? 'aggressive' : 'standard' };
+    blockerMeta = { levels: body.levels || null, cosmetic: body.cosmetic || blockerMeta.cosmetic };
+    blockedTotal = Number(body.blocked) || 0;
+  } catch {
+    /* keep the defaults: blocking on, standard */
+  }
+  renderBlocker();
+  pushBlockerToWorker();
+  applyCosmetic();
+}
+
+function pushBlockerToWorker() {
+  try {
+    navigator.serviceWorker?.controller?.postMessage({ type: 'xsafe-blocker', config: blocker });
+  } catch {
+    /* the worker will read the state from _blocker on its next activate */
+  }
+}
+
+async function saveBlocker(patch) {
+  blocker = { ...blocker, ...patch };
+  renderBlocker();
+  pushBlockerToWorker();
+  applyCosmetic();
+  try {
+    const response = await fetch(blockerEndpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(blocker),
+    });
+    if (response.ok) {
+      const body = await response.json();
+      blocker = { enabled: body.enabled !== false, level: body.level };
+      renderBlocker();
+    }
+  } catch {
+    /* the toolbar already shows the optimistic state; the next load re-reads it */
+  }
+}
+
+blockerToggle?.addEventListener('click', () => saveBlocker({ enabled: !blocker.enabled }));
+
+blockerLevels?.addEventListener('click', (event) => {
+  const button = event.target.closest('.level');
+  if (!button || button.disabled) return;
+  if (button.dataset.level === blocker.level) return;
+  saveBlocker({ level: button.dataset.level });
+});
+
+/* ------------------------------------------------------- toolbar visibility */
+
+function setBarHidden(hidden) {
+  document.body.classList.toggle('bar-hidden', hidden);
+  if (header) header.hidden = hidden;
+  if (showBar) showBar.hidden = !hidden;
+  try {
+    if (hidden) localStorage.setItem(BAR_HIDDEN_KEY, '1');
+    else localStorage.removeItem(BAR_HIDDEN_KEY);
+  } catch {
+    /* private mode */
+  }
+}
+
+function toggleBar() {
+  setBarHidden(!document.body.classList.contains('bar-hidden'));
+}
+
+hideBar?.addEventListener('click', () => setBarHidden(true));
+showBar?.addEventListener('click', () => setBarHidden(false));
+// Reachable when the proxied page is broken or the bar was hidden by mistake.
+window.addEventListener('keydown', (event) => {
+  if (event.altKey && event.shiftKey && (event.key === 'X' || event.key === 'x')) {
+    event.preventDefault();
+    toggleBar();
+  }
+});
+
+try {
+  setBarHidden(localStorage.getItem(BAR_HIDDEN_KEY) === '1');
+} catch {
+  /* private mode: the bar starts visible */
+}
+
 function navigate(value) {
   const url = normaliseTarget(value);
   if (!url) return;
@@ -189,10 +359,24 @@ backButton?.addEventListener('click', () => {
   }
 });
 
+frame?.addEventListener('load', () => {
+  applyCosmetic();
+});
+
+navigator.serviceWorker?.addEventListener('message', (event) => {
+  const data = event.data;
+  if (!data || data.type !== 'xsafe-blocker-state') return;
+  if (Number.isFinite(data.blocked)) blockedTotal = data.blocked;
+  if (typeof data.enabled === 'boolean') blocker.enabled = data.enabled;
+  if (data.level === 'standard' || data.level === 'aggressive') blocker.level = data.level;
+  renderBlocker();
+});
+
 async function main() {
   try {
     await ensureWorker();
     await ensureTransport();
+    await loadBlocker();
     setStatus('ready', `egress ${base.slice(1)}`);
     if (splash) splash.hidden = true;
     const target = boot.target || '';

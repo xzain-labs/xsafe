@@ -38,6 +38,8 @@ import { chooseDnsServers, parseDnsFromConf, renderResolvConf, hasDockerResolver
 import { parseBlocklist, buildMatchers, isBlocked, Blocklist, STARTER_BLOCKLIST } from '../src/blocklist.js';
 import { destinationRules } from '../src/wisp.js';
 import { ensureWorker, ensureEgress, sameImage } from '../src/provisioner.js';
+import { rulesFor, summary, blockedRequest, DOMAIN_RULES, COSMETIC_RULES } from '../src/rules.js';
+import { serviceWorkerScript } from '../src/uv.js';
 import { normaliseConfig, summariseConfig, isFullTunnel, describeChanges } from '../src/wireguard.js';
 
 const PROTON_CONF = `[Interface]
@@ -867,4 +869,77 @@ test('an unknown image id never causes churn, and sha256 prefixes compare equal'
   assert.equal(sameImage('sha256:abc', 'sha256:abd'), false);
   assert.equal(sameImage('', 'sha256:abc'), true);
   assert.equal(sameImage('sha256:abc', ''), true);
+});
+
+test('the two blocker levels are ordered: aggressive is standard plus more', () => {
+  const standard = rulesFor('standard');
+  const aggressive = rulesFor('aggressive');
+  for (const domain of standard.domains) assert.ok(aggressive.domains.includes(domain), `${domain} must stay in aggressive`);
+  for (const selector of standard.cosmetic) assert.ok(aggressive.cosmetic.includes(selector));
+  assert.ok(aggressive.domains.length > standard.domains.length);
+  assert.ok(aggressive.cosmetic.length > standard.cosmetic.length);
+
+  // The visible difference the toolbar shows.
+  const counts = summary();
+  assert.equal(counts.standard.domains, standard.domains.length);
+  assert.equal(counts.aggressive.adds.domains, aggressive.domains.length - standard.domains.length);
+  assert.ok(counts.aggressive.adds.domains > 0);
+  assert.ok(counts.aggressive.adds.cosmetic > 0);
+
+  // Every rule declares a known level and category, so a typo cannot silently
+  // create a rule that no level ever loads.
+  for (const rule of DOMAIN_RULES) {
+    assert.ok(['standard', 'aggressive'].includes(rule.level), `${rule.domain} has a level`);
+    assert.ok(['ads', 'tracking', 'annoyance'].includes(rule.category), `${rule.domain} has a category`);
+  }
+  for (const rule of COSMETIC_RULES) assert.ok(['standard', 'aggressive'].includes(rule.level));
+});
+
+test('the blocker decision refuses a listed host and nothing else', () => {
+  const on = { enabled: true, level: 'standard' };
+  assert.equal(blockedRequest('https://doubleclick.net/pixel', on).rule, 'doubleclick.net');
+  assert.equal(blockedRequest('https://stats.g.doubleclick.net/x', on).rule, 'doubleclick.net');
+  assert.equal(blockedRequest('https://example.com/', on), null);
+  assert.equal(blockedRequest('https://doubleclick.net.example.com/', on), null, 'suffix, not substring');
+  assert.equal(blockedRequest('https://popads.net/a', on), null, 'aggressive-only host at the standard level');
+  assert.equal(blockedRequest('https://popads.net/a', { enabled: true, level: 'aggressive' }).rule, 'popads.net');
+  assert.equal(blockedRequest('https://doubleclick.net/x', { enabled: false, level: 'aggressive' }), null, 'off blocks nothing');
+  assert.equal(blockedRequest('data:text/plain,hi', on), null);
+});
+
+test('the served service worker carries both rule levels and the refusal path', () => {
+  const script = serviceWorkerScript();
+  assert.match(script, /XSAFE_RULES = /);
+  assert.match(script, /uv\.route\(event\)/);
+  assert.match(script, /x-xsafe-blocked/);
+  assert.match(script, /_blocker/);
+  // event.request.url is absolute while __uv$config.prefix is a path: the
+  // blocker must strip the origin or it never matches a single request.
+  assert.match(script, /location\.origin \+ __uv\$config\.prefix/);
+  // The rule sets in the script are the same ones the tests just checked.
+  const match = script.match(/const XSAFE_RULES = (\{.*?\});\n/s);
+  assert.ok(match, 'the rules are embedded as JSON');
+  const embedded = JSON.parse(match[1]);
+  assert.deepEqual(embedded.standard.domains, rulesFor('standard').domains);
+  assert.deepEqual(embedded.aggressive.domains, rulesFor('aggressive').domains);
+  assert.deepEqual(embedded.aggressive.cosmetic, rulesFor('aggressive').cosmetic);
+});
+
+test('a session starts with the blocker on at the standard level and remembers changes', async () => {
+  const dir = tmpDir('blocker-store');
+  const store = await new SessionStore({ dir, config: 'us-21' }).load();
+  const session = store.create({ label: 'blocker' });
+  assert.deepEqual(session.blocker, { enabled: true, level: 'standard' });
+  assert.equal(session.blocked, 0);
+
+  assert.deepEqual(store.setBlocker(session.hash, { enabled: false }), { enabled: false, level: 'standard' });
+  assert.deepEqual(store.setBlocker(session.hash, { level: 'aggressive' }), { enabled: false, level: 'aggressive' });
+  assert.deepEqual(store.setBlocker(session.hash, { level: 'nonsense' }), { enabled: false, level: 'aggressive' }, 'unknown levels are ignored');
+  assert.equal(store.addBlocked(session.hash, 4), 4);
+  assert.equal(store.addBlocked(session.hash, 0), 4);
+
+  // Reload from disk: the state is part of the session document.
+  await store.flush();
+  const again = await new SessionStore({ dir, config: 'us-21' }).load();
+  assert.deepEqual(again.get(session.hash).blocker, { enabled: false, level: 'aggressive' });
 });

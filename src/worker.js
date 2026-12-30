@@ -12,6 +12,15 @@ import { isSessionHash, safeEqual } from './util.js';
 import { CookieJar } from './cookies.js';
 import { readResolvServers, hasDockerResolver, describeDns } from './dns.js';
 import { Blocklist } from './blocklist.js';
+import { summary as rulesSummary, rulesFor } from './rules.js';
+
+/** What the toolbar needs to render the levels and apply cosmetic rules. */
+function blockerView() {
+  return {
+    levels: rulesSummary(),
+    cosmetic: { standard: rulesFor('standard').cosmetic, aggressive: rulesFor('aggressive').cosmetic },
+  };
+}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(here, '..', 'public');
@@ -186,6 +195,32 @@ export function createWorkerApp({ configId, store, base, internalToken = '', log
     const isEngineAsset = /\/(uv|epoxy|baremux)\//.test(req.path);
     if (!isEngineAsset) store.touch(hash);
     next();
+  });
+
+  // Per-session ad blocker state. The session hash is the credential, like the
+  // rest of the session routes.
+  app.get(`${base}/:session/_blocker`, (req, res) => {
+    const session = store.get(req.session.hash);
+    res.json({
+      ...session.blocker,
+      blocked: session.blocked,
+      ...blockerView(),
+    });
+  });
+
+  app.post(`${base}/:session/_blocker`, (req, res) => {
+    const patch = {
+      enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
+      level: req.body?.level,
+    };
+    const blocker = store.setBlocker(req.session.hash, patch);
+    if (!blocker) return res.status(404).json({ error: 'no such session' });
+    res.json({ ...blocker, blocked: store.get(req.session.hash).blocked, ...blockerView() });
+  });
+
+  app.post(`${base}/:session/_blocked`, (req, res) => {
+    const count = Number(req.body?.count) || 0;
+    res.json({ blocked: store.addBlocked(req.session.hash, count) });
   });
 
   app.post(`${base}/:session/_history`, (req, res) => {

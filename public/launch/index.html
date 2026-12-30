@@ -15,12 +15,23 @@
         <button type="button" id="reload" class="icon" title="Reload">&#8635;</button>
         <input id="address" name="address" spellcheck="false" placeholder="address or search" value="{{TARGET_TEXT}}" />
       </form>
+      <div class="blocker" id="blocker">
+        <button type="button" id="blocker-toggle" class="icon shield" aria-pressed="true" title="Ad blocker: on">&#128737;</button>
+        <div class="levels" id="blocker-levels" role="group" aria-label="blocker level">
+          <button type="button" class="level active" data-level="standard">Standard</button>
+          <button type="button" class="level" data-level="aggressive">Aggressive</button>
+        </div>
+        <span class="badge" id="blocked-count" title="requests blocked in this session">0 blocked</span>
+        <button type="button" id="hide-bar" class="icon" title="Hide toolbar (Alt+Shift+X)">&#9650;</button>
+      </div>
       <div class="meta">
         <span class="badge" id="config-badge" title="egress config">{{CONFIG}}</span>
         <span class="badge" id="session-badge" title="session">session {{SHORT}}</span>
         <span class="dot" id="status" title="starting"></span>
       </div>
     </header>
+
+    <button type="button" id="show-bar" class="handle" hidden title="Show toolbar (Alt+Shift+X)">xsafe</button>
 
     <main class="stage">
       <iframe id="frame" title="proxied page"></iframe>

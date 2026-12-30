@@ -19,6 +19,9 @@ function emptySession({ config, hash, label }) {
     hosts: {},
     history: [],
     cookies: [],
+    // Per-session ad blocker: on by default at the conservative level.
+    blocker: { enabled: true, level: 'standard' },
+    blocked: 0,
   };
 }
 
@@ -31,6 +34,12 @@ function normalise(session, config) {
   merged.history = Array.isArray(session.history) ? session.history : [];
   merged.cookies = Array.isArray(session.cookies) ? session.cookies : [];
   merged.revoked = Boolean(session.revoked);
+  const blocker = session.blocker && typeof session.blocker === 'object' ? session.blocker : {};
+  merged.blocker = {
+    enabled: blocker.enabled !== false,
+    level: blocker.level === 'aggressive' ? 'aggressive' : 'standard',
+  };
+  merged.blocked = Number.isFinite(session.blocked) ? session.blocked : 0;
   return merged;
 }
 
@@ -161,6 +170,28 @@ export class SessionStore {
     this._countHost(session, host);
     this._schedule();
     return session;
+  }
+
+  /** Toggle or retune the blocker for one session. Unknown fields are ignored. */
+  setBlocker(hash, patch = {}) {
+    const session = this.get(hash);
+    if (!session) return null;
+    const next = { ...session.blocker };
+    if (typeof patch.enabled === 'boolean') next.enabled = patch.enabled;
+    if (patch.level === 'standard' || patch.level === 'aggressive') next.level = patch.level;
+    session.blocker = next;
+    session.lastSeenAt = nowIso();
+    this._schedule();
+    return session.blocker;
+  }
+
+  addBlocked(hash, count = 1) {
+    const session = this.get(hash);
+    if (!session) return 0;
+    const added = Math.max(0, Math.min(1000, Number(count) || 0));
+    session.blocked += added;
+    this._schedule();
+    return session.blocked;
   }
 
   setCookies(hash, cookies) {

@@ -2,6 +2,7 @@ import express from 'express';
 import { uvPath } from '@titaniumnetwork-dev/ultraviolet';
 import { epoxyPath } from '@mercuryworkshop/epoxy-transport';
 import { baremuxPath } from '@mercuryworkshop/bare-mux/node';
+import { rulesFor } from './rules.js';
 
 export { uvPath, epoxyPath, baremuxPath };
 
@@ -119,31 +120,156 @@ self.__uv$config = {
 `;
 }
 
-/** Ultraviolet's worker plus the update lifecycle it leaves out. */
+/**
+ * Ultraviolet's worker plus the update lifecycle it leaves out, and the session
+ * blocker.
+ *
+ * The blocker lives here because this is where a page's requests become proxy
+ * requests: `uv.route(event)` claims every URL in the session scope, so a
+ * blocked destination is refused before it reaches Wisp and before any bytes
+ * leave the browser. The rules for both levels are baked in at serve time, and
+ * the session's own on/off state comes from `_blocker`, so two sessions in the
+ * same browser block independently.
+ */
 export function serviceWorkerScript() {
-  return `/* xsafe service worker: ultraviolet plus skipWaiting/clients.claim */
+  const rules = {
+    standard: rulesFor('standard'),
+    aggressive: rulesFor('aggressive'),
+  };
+  return `/* xsafe service worker: ultraviolet, blocker, update lifecycle */
 importScripts('uv.bundle.js');
 importScripts('uv.config.js');
 importScripts(__uv$config.sw || 'uv.sw.js');
 
 const uv = new UVServiceWorker();
 
+const XSAFE_RULES = ${JSON.stringify(rules)};
+const XSAFE_BLOCKER_URL = new URL('../_blocker', self.location.href).href;
+const XSAFE_BLOCKED_URL = new URL('../_blocked', self.location.href).href;
+
+let xsafe = { enabled: true, level: 'standard' };
+let blocked = 0;
+let unsent = 0;
+let flushTimer = null;
+
+function normalise(config) {
+  return {
+    enabled: !config || config.enabled !== false,
+    level: config && config.level === 'aggressive' ? 'aggressive' : 'standard',
+  };
+}
+
+async function loadConfig() {
+  try {
+    const response = await fetch(XSAFE_BLOCKER_URL, { cache: 'no-store' });
+    if (response.ok) xsafe = normalise(await response.json());
+  } catch (error) {
+    /* keep the last known state rather than unblocking by accident */
+  }
+}
+
+function hostOfProxyUrl(url) {
+  // event.request.url is absolute; __uv$config.prefix is a path.
+  const absolute = location.origin + __uv$config.prefix;
+  const base = url.startsWith(absolute) ? absolute : url.startsWith(__uv$config.prefix) ? __uv$config.prefix : '';
+  if (!base) return '';
+  const rest = url.slice(base.length).split('#')[0];
+  try {
+    return new URL(__uv$config.decodeUrl(rest)).hostname.toLowerCase();
+  } catch (error) {
+    return '';
+  }
+}
+
+function ruleFor(host) {
+  if (!xsafe.enabled || !host) return '';
+  const list = XSAFE_RULES[xsafe.level] || XSAFE_RULES.standard;
+  for (const domain of list.domains) {
+    if (host === domain || host.slice(-(domain.length + 1)) === '.' + domain) return domain;
+  }
+  return '';
+}
+
+function blockedResponse(rule, request) {
+  if (request.mode === 'navigate') {
+    const html =
+      '<!doctype html><html><head><meta charset="utf-8"><title>blocked by xsafe</title></head>' +
+      '<body style="font:16px/1.5 system-ui;margin:0;display:grid;place-items:center;height:100vh;background:#0d1117;color:#c9d1d9">' +
+      '<div style="text-align:center;max-width:34rem;padding:2rem">' +
+      '<p style="font-size:1.1rem;margin:0 0 .5rem">Blocked by the xsafe ad blocker</p>' +
+      '<p style="color:#8b949e;margin:0">' + rule + ' is on the session blocklist. ' +
+      'Turn the blocker off in the toolbar to load it.</p></div></body></html>';
+    return new Response(html, { status: 403, headers: { 'content-type': 'text/html; charset=utf-8', 'x-xsafe-blocked': rule } });
+  }
+  return new Response(null, { status: 204, headers: { 'x-xsafe-blocked': rule } });
+}
+
+function notify() {
+  self.clients.matchAll({ includeUncontrolled: true }).then((clients) => {
+    for (const client of clients) client.postMessage({ type: 'xsafe-blocker-state', blocked, ...xsafe });
+  }).catch(() => {});
+}
+
+function flush() {
+  if (!unsent) return;
+  const count = unsent;
+  unsent = 0;
+  try {
+    fetch(XSAFE_BLOCKED_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ count }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch (error) {
+    /* the in-memory counter is still shown in the toolbar */
+  }
+}
+
+function countBlock(rule) {
+  blocked += 1;
+  unsent += 1;
+  notify();
+  if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = null; flush(); }, 5000);
+}
+
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil(Promise.all([self.clients.claim(), loadConfig()]));
 });
 
 self.addEventListener('message', (event) => {
-  if (event.data === 'xsafe-skip-waiting') self.skipWaiting();
+  const data = event.data;
+  if (data === 'xsafe-skip-waiting') {
+    self.skipWaiting();
+    return;
+  }
+  if (data && data.type === 'xsafe-blocker') {
+    xsafe = normalise(data.config);
+    const persist = fetch(XSAFE_BLOCKER_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(xsafe),
+    }).catch(() => {});
+    event.waitUntil ? event.waitUntil(persist) : persist;
+    notify();
+    return;
+  }
+  if (data && data.type === 'xsafe-blocker-stats') notify();
 });
 
 self.addEventListener('fetch', (event) => {
-  if (uv.route(event)) {
-    event.respondWith(uv.fetch(event));
+  if (!uv.route(event)) return;
+  const rule = ruleFor(hostOfProxyUrl(event.request.url));
+  if (rule) {
+    countBlock(rule);
+    event.respondWith(blockedResponse(rule, event.request));
+    return;
   }
+  event.respondWith(uv.fetch(event));
 });
 `;
 }
