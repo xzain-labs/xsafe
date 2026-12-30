@@ -298,10 +298,10 @@ const ROLE_WS: u8 = 1
 const ROLE_STREAM: u8 = 2
 const HANDSHAKE_MAX: u64 = 16_384
 
-/// A TCP listener for the wisp port. Loopback by default; the HTTP server is
-/// the only thing that should face the network in this spike.
-pub fn try_listen(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
-    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch {
+/// A TCP listener for the wisp port on the address `main` resolved from
+/// `XSAFE_BIND` (loopback unless the operator asks for more).
+pub fn try_listen(addr: std.sys.SocketAddr) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch {
         _ => return Option.None,
     }
     Option.Some(move fd)

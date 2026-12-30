@@ -1,64 +1,91 @@
 # xsafe (Blood) — linux-arm64
 
-A single static binary that proxies a website through its own Wisp server, with the
-Ultraviolet browser client served from the `engine/` directory next to it. No Node,
-no npm, no JavaScript at runtime, no glibc dependency (musl, statically linked).
+Single static binary. No Node, no glibc, no toolchain, no install step.
 
-**This directory has the arm64 build.** `blood/xsafe-blood-linux-arm64` is the binary
-to run on ayat (Ampere arm64). Building from source is the alternative, not the
-requirement; see `BUILD.md`.
-
-## Run
+## 1. Plain local run
 
 ```sh
-cd blood
-./xsafe-blood-linux-arm64
+tar xzf xsafe-blood-linux-arm64.tar.gz
+cd xsafe-arm64
+./xsafe-blood
 # xsafe (blood): http on 127.0.0.1:8791, wisp on ws://127.0.0.1:8792/, engine at ./engine
 ```
 
-Then, in another shell:
+Open http://127.0.0.1:8791/ — it creates a session on the first visit (reuses it
+after that) and redirects to the launcher, where you type a site and browse.
+
+`engine/` must stay next to the binary, or set `XSAFE_ENGINE=/path/to/engine`.
+
+## 2. Configuration
+
+| variable | default | meaning |
+| --- | --- | --- |
+| `XSAFE_BIND` | `127.0.0.1` | IPv4 address both listeners bind |
+| `XSAFE_HTTP_PORT` | `8791` | launcher + API port |
+| `XSAFE_WISP_PORT` | `8792` | wisp proxy port |
+| `XSAFE_ENGINE` | `./engine` | where the browser assets live |
+
+Blank or unparseable values fall back to the defaults, so nothing changes unless
+you set them.
+
+> The committed `blood/xsafe-blood-linux-arm64` was built before these variables
+> existed: it always binds 127.0.0.1 on 8791/8792 and ignores `XSAFE_BIND`,
+> `XSAFE_HTTP_PORT` and `XSAFE_WISP_PORT`. Build from source (`BUILD.md`) if you
+> need to bind another address or port, which section 3 below requires.
+
+## 3. Running inside the WireGuard egress namespace
+
+The binary has to run *inside* the egress container's network namespace so its
+outbound connections leave through the tunnel. Bind it to all interfaces there
+and reach it from the host through the container's IP:
 
 ```sh
-curl -s http://127.0.0.1:8791/api/sessions/create     # -> {"session":{"hash":"...","config":"direct"}}
-# open http://127.0.0.1:8791/direct/<hash>/wikipedia.org in a browser
+# find the egress container
+docker ps --format '{{.Names}}'
+
+# its PID and its address on the docker network
+PID=$(docker inspect -f '{{.State.Pid}}' xsafe-egress-wg-us-free-54)
+IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' xsafe-egress-wg-us-free-54)
+echo "$IP"          # e.g. 172.20.0.7
+
+# start the binary inside that namespace
+sudo nsenter -t "$PID" -n \
+  env XSAFE_BIND=0.0.0.0 XSAFE_HTTP_PORT=8791 XSAFE_WISP_PORT=8792 \
+  /path/to/xsafe-arm64/xsafe-blood
 ```
 
-`engine/` must stay next to the binary (or set `XSAFE_ENGINE=/path/to/engine`).
+Then from the host open `http://<IP>:8791/` and browse as usual. The launcher
+takes the target site; the proxy resolves and connects from inside the namespace,
+so its traffic uses the tunnel.
 
-Both listeners bind 127.0.0.1 only. The ports are compiled in: `src/main.blood`
-(http 8791) and `src/wisp.blood` (wisp 8792). To expose it beyond loopback you need a
-build with those two numbers changed, or a local forwarder.
+`engine/` is read relative to the binary (or `XSAFE_ENGINE`), not the namespace,
+so nothing else needs to be inside the container.
 
-Sessions live in memory, so a restart needs a new session hash. Deep links work:
-everything after `/<config>/<session>/` is the target site.
+### Check the exit IP through the proxy
 
-## Endpoints
+In the session, load:
 
-- `GET /health` → `{"ok":true,"role":"xsafe-blood","sessions":N}`
-- `GET /api/sessions` → all sessions with request and byte counts
-- `GET /api/sessions/create` → new session
-- `GET /direct/<session>` → launcher (address bar, blocker toolbar, iframe)
-- `GET /direct/<session>/uv|epoxy|baremux|app/*` → the browser engine
-- `ws://127.0.0.1:8792/` → Wisp (speaks v1 and v2; the browser client uses v1)
+```
+http://<IP>:8791/direct/<hash>/ipinfo.io/json
+```
 
-## What it does not have yet
+and compare `ip` with what the host sees on its own (`curl -s https://ipinfo.io/json`
+outside the tunnel). Through the proxy it must be the tunnel's address, not the
+host's. If they match, the traffic is not going through the tunnel — check that
+the binary is really running inside the namespace (`nsenter ... ip route` should
+show the wg interface as the default route).
 
-- No WireGuard code: like the Node build, the egress is the network namespace the
-  process runs in (`direct` here = the host's own network). One config, one session,
-  one site is the slice; multi-config routing is not built.
-- Sessions are in memory only (no `data/` directory yet).
-- No ad blocker backend (`_blocker` endpoints), so the toolbar shows its defaults.
-- Server-side cookie jar is not implemented.
+## 4. API
 
-## Build provenance
+```sh
+curl -s http://127.0.0.1:8791/health
+curl -s http://127.0.0.1:8791/api/sessions
+curl -s http://127.0.0.1:8791/api/sessions/create     # {"session":{"hash":"...","config":"direct"}}
+```
+
+## 5. Build provenance
 
 - blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)
-- cross-compiled from x86-64 Linux with clang 18 + lld, `--target aarch64-unknown-linux-gnu`,
-  musl aarch64 sysroot (aarch64-linux-musl-cross), `-static`
-- `blood build --target aarch64-unknown-linux-gnu -o xsafe-blood`
-- verified: ELF 64-bit LSB, ARM aarch64, statically linked, no interpreter, stripped
-
-`blood/xsafe-blood-linux-arm64` sha256
-`4e4211dbce7874451adcd839196783356247662bb9c83fb8d9fd75aa14dc7808`, 1,095,296 bytes.
-The build was checked by running it under qemu-aarch64; it has not been run on the
-target machine yet.
+- cross-compiled from x86-64 with clang 18 + lld, `--target aarch64-unknown-linux-gnu`,
+  musl aarch64 sysroot, `-static`
+- verified: ELF 64-bit LSB executable, ARM aarch64, statically linked, no interpreter, stripped

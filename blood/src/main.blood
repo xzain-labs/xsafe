@@ -157,6 +157,15 @@ layer Xsafe.Exchange: http.Exchange needs { std.sys.Clock, std.sys.Fs, std.sys.N
             return http.Outcome.Reply(http.Response.text(201, "{\"session\":{\"hash\":\"${made.hash}\",\"config\":\"${made.config}\"}}\n").with_content_type("application/json"))
         }
         let trimmed = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+        // The root is the front door: reuse the newest session or make one, then
+        // send the browser straight to its launcher. A 404 here was a dead end
+        // for anyone who just opened the port.
+        if trimmed.is_empty() {
+            let existing = Shared.with_mutex(sessions, { xs => xs.clone() })
+            let pick = if existing.len() > 0 { existing[existing.len() - 1].clone() } else { create(sessions, counter, "direct") }
+            let to = "/${pick.config}/${pick.hash}/"
+            return http.Outcome.Reply(http.Response.text(302, "").with_added_header("Location", to))
+        }
         let parts = trimmed.split("/")
         if parts.len() < 2 { return http.Outcome.Reply(http.Response.text(404, "not found\n")) }
         let config = parts[0].clone()
@@ -210,14 +219,51 @@ layer Xsafe.Exchange: http.Exchange needs { std.sys.Clock, std.sys.Fs, std.sys.N
     }
 }
 
+/// `XSAFE_BIND` as an IPv4 address in host byte order (the form
+/// `http.ServerConfig.addr` takes). Unset, blank or unparseable keeps loopback,
+/// so nothing changes for the local case; `0.0.0.0` is what a container or a
+/// netns needs so the tunnel's host can reach it.
+fn bind_addr() -> u32 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("XSAFE_BIND") ?? ""
+    let s = raw.trim()
+    if s.is_empty() { return http.LOOPBACK }
+    let parts = s.split(".")
+    if parts.len() != 4 { return http.LOOPBACK }
+    let acc: u32 = 0
+    for i in 0..4 {
+        let octet = std.num.parse_u16(parts[i]) ?? 256u16
+        if octet > 255 { return http.LOOPBACK }
+        acc = (acc << 8) | octet.to_u32()
+    }
+    acc
+}
+
+/// An unsigned port from `name`, or `fallback` when unset, blank, zero or bad.
+fn env_port(name: str, fallback: u16) -> u16 needs { std.sys.Env } {
+    let raw = std.sys.Env.var(name) ?? ""
+    let s = raw.trim()
+    if s.is_empty() { return fallback }
+    let v = std.num.parse_u16(s) ?? 0u16
+    if v == 0 { return fallback }
+    v
+}
+
+fn bind_text(addr: u32) -> str {
+    "${(addr >> 24) & 255}.${(addr >> 16) & 255}.${(addr >> 8) & 255}.${addr & 255}"
+}
+
 pub fn main() needs { http.WorkerLane, http.SseHub, http.PipeLane } fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, Xsafe.Exchange, http.Ticker.None, http.WorkerLane.None, http.SseHub.None, http.PipeLane.None, std.tasks.PoolTasks } {
-        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 8791 })?
+        let addr = bind_addr()
+        let http_port = env_port("XSAFE_HTTP_PORT", 8791)
+        let wisp_port = env_port("XSAFE_WISP_PORT", 8792)
+        let wisp_sock = std.sys.SocketAddr.parse_ip(bind_text(addr), wisp_port) ?? std.sys.SocketAddr.localhost(wisp_port)
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: addr, port: http_port })?
         defer handle.release()
-        std.sys.Stdio.eprintln("xsafe (blood): http on 127.0.0.1:8791, wisp on ws://127.0.0.1:8792/, engine at ${engine_root()}")
+        std.sys.Stdio.eprintln("xsafe (blood): http on ${bind_text(addr)}:${http_port}, wisp on ws://${bind_text(addr)}:${wisp_port}/, engine at ${engine_root()}")
         scope {
             let wisp_task = fork {
-                match (xsafe.wisp.try_listen(8792)) {
+                match (xsafe.wisp.try_listen(wisp_sock)) {
                     .Some(listener) => xsafe.wisp.serve_all(move listener) catch {
                         std.sys.IoError { .. } => std.sys.Stdio.eprintln("wisp loop stopped: io error"),
                     },
