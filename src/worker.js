@@ -11,6 +11,7 @@ import { attachWisp } from './wisp.js';
 import { isSessionHash, safeEqual } from './util.js';
 import { CookieJar } from './cookies.js';
 import { readResolvServers, hasDockerResolver, describeDns } from './dns.js';
+import { Blocklist } from './blocklist.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(here, '..', 'public');
@@ -48,7 +49,7 @@ function renderLauncher({ configId, base, session, target, short }) {
  * `/direct`, which is the "no tunnel" egress: same code, same session model,
  * different network position.
  */
-export function createWorkerApp({ configId, store, base, internalToken = '', log = logEvent }) {
+export function createWorkerApp({ configId, store, base, internalToken = '', log = logEvent, blocklist = null }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', true);
@@ -125,6 +126,12 @@ export function createWorkerApp({ configId, store, base, internalToken = '', log
   });
 
   const resolvFile = process.env.XSAFE_RESOLV_CONF || '/etc/resolv.conf';
+
+  internal.get('/blocklist-status', (req, res) => {
+    if (!blocklist) return res.json({ config: configId, domains: 0, file: '', sample: [] });
+    blocklist.reload();
+    res.json({ config: configId, ...blocklist.status() });
+  });
 
   internal.get('/dns-status', (req, res) => {
     const servers = readResolvServers(resolvFile);
@@ -262,10 +269,12 @@ export async function startWorker() {
   }
   logEvent('dns_configured', { config: configId, servers: resolvers, summary: describeDns(resolvers) });
 
+  const blocklist = new Blocklist({ dataDir: config.dataDir, log: logEvent });
+
   const store = await new SessionStore({ dir: config.dataDir, config: configId, log: logEvent }).load();
   const internalToken = config.internalToken || readInternalToken(config.internalTokenFile);
   const base = `/${configId}`;
-  const app = createWorkerApp({ configId, store, base, internalToken });
+  const app = createWorkerApp({ configId, store, base, internalToken, blocklist });
 
   const server = http.createServer((req, res) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -273,7 +282,7 @@ export async function startWorker() {
     app(req, res);
   });
 
-  attachWisp(server, { store, base, log: logEvent });
+  attachWisp(server, { store, base, log: logEvent, blocklist });
 
   await new Promise((resolve) => server.listen({ port: config.port, host: '0.0.0.0' }, resolve));
   logEvent('worker_listening', { config: configId, port: config.port, sessions: store.sessions.size });

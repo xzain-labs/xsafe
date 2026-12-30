@@ -40,6 +40,22 @@ const PRIVATE_HOSTS = [
 wisp.options.port_whitelist = parsePorts(process.env.XSAFE_WISP_PORTS);
 if (!allowPrivate) wisp.options.hostname_blacklist = PRIVATE_HOSTS;
 
+/**
+ * Destination rules for a worker: the private-range guard plus whatever the
+ * blocklist holds. Wisp refuses the connection before any bytes are fetched, so
+ * a blocked host never receives the request.
+ */
+export function destinationRules(blocklist) {
+  if (!blocklist) return allowPrivate ? [] : [...PRIVATE_HOSTS];
+  blocklist.reload();
+  return allowPrivate ? [...blocklist.matchers] : [...PRIVATE_HOSTS, ...blocklist.matchers];
+}
+
+export function applyDestinationRules(blocklist) {
+  if (!blocklist) return;
+  wisp.options.hostname_blacklist = destinationRules(blocklist);
+}
+
 export const wispOptions = {
   ports: wisp.options.port_whitelist,
   allowPrivate,
@@ -57,7 +73,7 @@ function byteLength(chunk) {
  * accounting without looking inside the tunnel, which is opaque by design (the
  * destination TLS is terminated in the browser, not here).
  */
-export function createWispHandler({ store, base, log = () => {}, maxConcurrent = 256 }) {
+export function createWispHandler({ store, base, log = () => {}, maxConcurrent = 256, blocklist = null }) {
   const pattern = new RegExp(`^${base}/([a-z0-9]{8,64})/wisp/?$`);
   let concurrent = 0;
 
@@ -85,6 +101,9 @@ export function createWispHandler({ store, base, log = () => {}, maxConcurrent =
       socket.destroy();
       return true;
     }
+
+    // Cheap stat: an edited blocklist takes effect on the next connection.
+    if (blocklist) applyDestinationRules(blocklist);
 
     concurrent += 1;
     store.recordConnection(hash);

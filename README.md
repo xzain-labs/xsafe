@@ -102,6 +102,7 @@ Overrides, when the defaults collide with something already running:
 | `XSAFE_HTTP_PORT` | `80` | move plain HTTP |
 | `XSAFE_HTTPS_PORT` | `443` | move HTTPS (only with `deploy/tls.yml`) |
 | `XSAFE_BIND_IP` | `0.0.0.0` | bind to one address instead of every interface |
+| `<data>/blocklist.txt` | 18 starter domains | destination blocklist; edit and it reloads on the next request |
 
 ### Caddy will not start
 

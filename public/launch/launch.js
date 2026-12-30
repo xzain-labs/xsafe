@@ -77,7 +77,14 @@ async function ensureWorker() {
   if (location.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(location.hostname)) {
     throw new Error('service workers need https; put xsafe behind a domain or use localhost');
   }
-  await navigator.serviceWorker.register(`${base}/${session}/uv/sw.js`, { scope: `${base}/${session}/` });
+  const registration = await navigator.serviceWorker.register(`${base}/${session}/uv/sw.js`, {
+    scope: `${base}/${session}/`,
+    updateViaCache: 'none',
+  });
+  // A new build must not wait for every tab to close: ask for an update and
+  // push a waiting worker through.
+  await registration.update().catch(() => {});
+  if (registration.waiting) registration.waiting.postMessage('xsafe-skip-waiting');
   await navigator.serviceWorker.ready;
 }
 
@@ -89,6 +96,38 @@ async function ensureTransport() {
   }
 }
 
+/**
+ * A proxied document is same-origin, so the launcher can look inside it. Keep
+ * the splash up until the page has styles of its own, which stops a slow site
+ * from showing as raw unstyled markup while its CSS is still arriving.
+ */
+function waitForStyledDocument(host) {
+  if (!splash) return;
+  splash.hidden = false;
+  if (splashTitle) splashTitle.textContent = `Loading ${host}`;
+  if (splashNote) splashNote.textContent = 'waiting for the page to bring its styles';
+
+  const started = Date.now();
+  const timer = setInterval(() => {
+    let done = false;
+    try {
+      const doc = frame.contentDocument;
+      if (doc) {
+        const hasStyles = doc.styleSheets.length > 0;
+        const settled = doc.readyState === 'complete';
+        const noStylesExpected = !doc.querySelector('link[rel=stylesheet], style');
+        done = hasStyles || (settled && noStylesExpected);
+      }
+    } catch {
+      done = true; // not same-origin after all: stop waiting rather than hang
+    }
+    if (done || Date.now() - started > 15000) {
+      clearInterval(timer);
+      if (splash) splash.hidden = true;
+    }
+  }, 200);
+}
+
 function navigate(value) {
   const url = normaliseTarget(value);
   if (!url) return;
@@ -96,6 +135,7 @@ function navigate(value) {
     fail('the proxy config did not load');
     return;
   }
+  waitForStyledDocument(url.replace(/^https?:\/\//, '').split('/')[0]);
   frame.src = prefix + window.__uv$config.encodeUrl(url);
   input.value = pretty(url);
   lastAddress = url;

@@ -1,4 +1,3 @@
-import path from 'node:path';
 import express from 'express';
 import { uvPath } from '@titaniumnetwork-dev/ultraviolet';
 import { epoxyPath } from '@mercuryworkshop/epoxy-transport';
@@ -120,6 +119,35 @@ self.__uv$config = {
 `;
 }
 
+/** Ultraviolet's worker plus the update lifecycle it leaves out. */
+export function serviceWorkerScript() {
+  return `/* xsafe service worker: ultraviolet plus skipWaiting/clients.claim */
+importScripts('uv.bundle.js');
+importScripts('uv.config.js');
+importScripts(__uv$config.sw || 'uv.sw.js');
+
+const uv = new UVServiceWorker();
+
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data === 'xsafe-skip-waiting') self.skipWaiting();
+});
+
+self.addEventListener('fetch', (event) => {
+  if (uv.route(event)) {
+    event.respondWith(uv.fetch(event));
+  }
+});
+`;
+}
+
 const staticOptions = {
   index: false,
   redirect: false,
@@ -140,11 +168,16 @@ export function mountEngine(app, { base }) {
 
   // The worker lives in /<config>/<session>/uv/ but must control the whole
   // session scope, so it needs the Service-Worker-Allowed header.
+  //
+  // The stock Ultraviolet worker neither calls skipWaiting nor claims clients,
+  // so a shipped fix sits in "waiting" until every tab for the scope is closed
+  // and the old logic keeps running. This wrapper adds both, which makes a new
+  // build take effect on the next navigation instead of hours later.
   app.get(`${base}/:session/uv/sw.js`, (req, res) => {
     res.setHeader('Service-Worker-Allowed', `${base}/${req.params.session}/`);
     res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    res.sendFile(path.join(uvPath, 'sw.js'));
+    res.type('application/javascript').send(serviceWorkerScript());
   });
 
   app.use(`${base}/:session/uv`, express.static(uvPath, staticOptions));

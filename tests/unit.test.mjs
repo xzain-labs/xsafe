@@ -35,6 +35,8 @@ import { listConfigs } from '../src/router.js';
 import { CookieJar, domainMatches, pathMatches } from '../src/cookies.js';
 import { backoffMs, RetryGate } from '../src/backoff.js';
 import { chooseDnsServers, parseDnsFromConf, renderResolvConf, hasDockerResolver, readResolvServers } from '../src/dns.js';
+import { parseBlocklist, buildMatchers, isBlocked, Blocklist, STARTER_BLOCKLIST } from '../src/blocklist.js';
+import { destinationRules } from '../src/wisp.js';
 import { normaliseConfig, summariseConfig, isFullTunnel, describeChanges } from '../src/wireguard.js';
 
 const PROTON_CONF = `[Interface]
@@ -709,4 +711,58 @@ test('the entrypoint rewrites the resolver list for workers only', () => {
     stdio: 'pipe',
   });
   assert.match(fs.readFileSync(resolv2, 'utf8'), /127\.0\.0\.11/);
+});
+
+test('the destination blocklist parses hosts files and matches only real subdomains', () => {
+  const domains = parseBlocklist(`# comment
+doubleclick.net
+0.0.0.0 ads.example.com   # hosts format
+*.wildcard.test
+not-a-domain
+`);
+  assert.ok(domains.includes('doubleclick.net'));
+  assert.ok(domains.includes('ads.example.com'));
+  assert.ok(domains.includes('wildcard.test'));
+  assert.equal(domains.includes('not-a-domain'), false);
+
+  assert.equal(isBlocked('doubleclick.net', domains), true);
+  assert.equal(isBlocked('ads.g.doubleclick.net', domains), true);
+  assert.equal(isBlocked('DOUBLECLICK.NET', domains), true);
+  // A substring match would block this; an anchored matcher must not.
+  assert.equal(isBlocked('doubleclick.net.example.com', domains), false);
+  assert.equal(isBlocked('notdoubleclick.net', domains), false);
+
+  const matchers = buildMatchers(['doubleclick.net']);
+  assert.equal(matchers[0].test('stats.g.doubleclick.net'), true);
+  assert.equal(matchers[0].test('mydoubleclick.net'), false);
+});
+
+test('the blocklist file is created once and reloaded when it changes', () => {
+  const dir = tmpDir('blocklist');
+  const list = new Blocklist({ dataDir: dir });
+  assert.ok(list.domains.length > 5, 'a starter list is written on first use');
+  assert.ok(list.domains.includes('doubleclick.net'));
+  assert.match(STARTER_BLOCKLIST, /doubleclick\.net/);
+
+  const file = list.file;
+  fs.writeFileSync(file, 'only-this.example\n');
+  const reloaded = list.reload();
+  assert.equal(reloaded.changed, true);
+  assert.deepEqual(list.domains, ['only-this.example']);
+  assert.equal(isBlocked('cdn.only-this.example', list.domains), true);
+  assert.equal(isBlocked('doubleclick.net', list.domains), false);
+});
+
+test('the rules handed to Wisp refuse a listed host and keep a normal one reachable', () => {
+  const dir = tmpDir('rules');
+  const list = new Blocklist({ dataDir: dir });
+  const rules = destinationRules(list);
+  // These are the matchers Wisp tests against on CONNECT, before it dials:
+  // node_modules/@mercuryworkshop/wisp-js/src/server/filter.mjs:78 returns
+  // close_reasons.HostBlocked when one matches.
+  const blocked = (host) => rules.some((rule) => rule.test(host));
+  assert.equal(blocked('doubleclick.net'), true);
+  assert.equal(blocked('stats.g.doubleclick.net'), true);
+  assert.equal(blocked('example.com'), false);
+  assert.equal(blocked('doubleclick.net.example.com'), false);
 });

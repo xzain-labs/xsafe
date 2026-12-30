@@ -285,7 +285,9 @@ One app process, one WireGuard container per config, and the app opens its upstr
 
 ### 8.5 Abuse controls
 
-Port allowlist for Wisp (80/443 plus an opt-in list), per-session bandwidth quota, per-config concurrency ceiling, and a destination blocklist that can be updated without a restart.
+Port allowlist for Wisp (80/443 plus an opt-in list), per-session bandwidth quota, per-config concurrency ceiling.
+
+**Destination blocklist (built).** `<data>/blocklist.txt`, one domain per line, subdomains included, hosts-file lines accepted. It is loaded into Wisp's `hostname_blacklist` alongside the private-range rules, so a listed host is refused at CONNECT — before DNS or TCP — and the browser sees a failed request rather than a filtered response. The file is re-stat'ed on each connection, so an edit takes effect without a restart; a starter list of 18 ad/tracking domains is written on first boot. `GET /internal/blocklist-status` on a worker reports the file, the domain count and a sample; the worker logs `blocklist_loaded` with the count. The list is not a content filter: it blocks destinations, not page elements that a first-party host serves.
 
 ### 8.6 Dashboard depth
 

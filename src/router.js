@@ -10,6 +10,7 @@ import { config, workerUrl } from './env.js';
 import { SessionStore, readInternalToken } from './store.js';
 import { createWorkerApp } from './worker.js';
 import { createWispHandler } from './wisp.js';
+import { Blocklist } from './blocklist.js';
 import { isConfigId, slugify, safeEqual, normaliseTarget, ensureAdminToken } from './util.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -122,14 +123,21 @@ export async function startRouter() {
   // Answerable from the log: which token is in force, and where it came from.
   log('admin_token_source', { source: admin.source, generated: admin.generated, file: admin.file || undefined });
   const directStore = await new SessionStore({ dir: config.dataDir, config: DIRECT_CONFIG.id, log }).load();
+  const directBlocklist = new Blocklist({ dataDir: config.dataDir, log });
   const directApp = createWorkerApp({
     configId: DIRECT_CONFIG.id,
     store: directStore,
     base: '/direct',
     internalToken,
     log,
+    blocklist: directBlocklist,
   });
-  const handleDirectWisp = createWispHandler({ store: directStore, base: '/direct', log });
+  const handleDirectWisp = createWispHandler({
+    store: directStore,
+    base: '/direct',
+    log,
+    blocklist: directBlocklist,
+  });
   const proxy = httpProxy.createProxyServer({ ws: true, xfwd: true, proxyTimeout: 120000, timeout: 120000 });
 
   proxy.on('error', (err, req, res) => {
