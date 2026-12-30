@@ -127,6 +127,32 @@ range and its content-length describe the media rather than a gzip stream.
 The flag is prepared, not proven on YouTube. A real player needs an https
 origin on a real domain; that test has not been run.
 
+## Staying on our origin
+
+A proxied document that navigates the top frame to an absolute URL is no longer
+proxied: the real site loads, and anything it does says nothing about the engine.
+`tests/rw/escape.mjs` loads thirteen pages, each trying one way out, and requires
+the top document's URL to still be ours afterwards: absolute anchor, `target=_top`,
+`setAttribute`, `innerHTML`, meta refresh, form action, `window.open(…, '_self')`,
+`location.assign`, `location.replace`, `location.href`, `history.pushState`,
+`window.location.href`, and a bare `location =` assignment. All thirteen stay.
+
+What makes that hold:
+
+- the server rewrites every URL attribute, so anchors and forms are ours before
+  any script runs;
+- `document.URL` and `document.documentURI` report the site's URL, like
+  `location.href` does, so a page that compares them does not decide it is
+  somewhere else and navigate to the canonical absolute URL;
+- a capture-phase click guard catches an anchor however its href was made,
+  including `setAttribute` and `innerHTML`, which never pass through the property
+  setters.
+
+Still open, and not closable from inside a page: a script that builds an absolute
+URL at runtime (concatenation, not a literal we can see) and hands it to a
+location setter. `location` is unforgeable, so no page script can intercept that
+write. The escape harness is the thing that catches it if it ever fires.
+
 ## Known gaps
 
 - YouTube player: player config (`ytInitialPlayerResponse`) is not touched, and

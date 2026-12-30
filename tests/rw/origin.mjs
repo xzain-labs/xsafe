@@ -73,6 +73,33 @@ const CSS = `.body { color: #111; }
 let lastQuery = '';
 let mediaHits = 0;
 
+/**
+ * Pages that each try one way out of the proxy. The target is the origin's own
+ * /page2.html, so an escape is visible as a navigation to it.
+ */
+function escapePages(origin) {
+  const away = `${origin}/page2.html`;
+  const wrap = (name, script, extra = '') =>
+    `<!doctype html><html><head><title>escape: ${name}</title></head><body id="escape-page">` +
+    `<h1>escape: ${name}</h1>${extra}<script>${script}</script></body></html>`;
+
+  return {
+    'anchor-absolute': wrap('anchor-absolute', `var a=document.createElement('a');a.href=${JSON.stringify(away)};a.textContent='go';document.body.appendChild(a);a.click();`),
+    'anchor-target-top': wrap('anchor-target-top', `var a=document.createElement('a');a.href=${JSON.stringify(away)};a.target='_top';a.textContent='go';document.body.appendChild(a);a.click();`),
+    'anchor-setattribute': wrap('anchor-setattribute', `var a=document.createElement('a');a.setAttribute('href',${JSON.stringify(away)});a.textContent='go';document.body.appendChild(a);a.click();`),
+    'anchor-innerhtml': wrap('anchor-innerhtml', `var d=document.createElement('div');d.innerHTML='<a id="inner" href="${away}">go</a>';document.body.appendChild(d);document.getElementById('inner').click();`),
+    'meta-refresh': wrap('meta-refresh', '/* the meta tag does it */', `<meta http-equiv="refresh" content="0; url=${away}">`),
+    'form-absolute': wrap('form-absolute', `var f=document.createElement('form');f.method='GET';f.action=${JSON.stringify(away)};document.body.appendChild(f);f.submit();`),
+    'window-open-self': wrap('window-open-self', `window.open(${JSON.stringify(away)},'_self');`),
+    'location-assign': wrap('location-assign', `location.assign(${JSON.stringify(away)});`),
+    'location-replace': wrap('location-replace', `location.replace(${JSON.stringify(away)});`),
+    'location-href': wrap('location-href', `location.href=${JSON.stringify(away)};`),
+    'pushstate-absolute': wrap('pushstate-absolute', `history.pushState({},'',${JSON.stringify(away)});`),
+    'window-location-href': wrap('window-location-href', `window.location.href=${JSON.stringify(away)};`),
+    'location-bare': wrap('location-bare', `location=${JSON.stringify(away)};`),
+  };
+}
+
 export async function startOrigin() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://origin.test');
@@ -177,6 +204,12 @@ export async function startOrigin() {
     if (url.pathname === '/media-document') {
       // Served from a media host but as HTML: the flag must still not touch it.
       return send(200, { 'content-type': 'text/html; charset=utf-8' }, '<!doctype html><title>media document</title><p>untouched</p>');
+    }
+    if (url.pathname.startsWith('/escape/') && url.pathname.endsWith('.html')) {
+      const name = url.pathname.slice('/escape/'.length, -'.html'.length);
+      const pages = escapePages(origin);
+      if (pages[name]) return send(200, { 'content-type': 'text/html; charset=utf-8' }, pages[name]);
+      return send(404, { 'content-type': 'text/plain' }, 'no such escape page');
     }
     if (url.pathname === '/manifest.json') {
       return send(200, { 'content-type': 'application/manifest+json' }, JSON.stringify({

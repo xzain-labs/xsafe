@@ -16,7 +16,8 @@
     "test:rw": "node tests/rw/e2e.mjs",
     "test:rw:live": "node tests/rw/live.mjs",
     "test:rw:media": "node tests/rw/media.mjs",
-    "test:rw:router": "node tests/rw/router.mjs"
+    "test:rw:router": "node tests/rw/router.mjs",
+    "test:rw:escape": "node tests/rw/escape.mjs"
   },
   "dependencies": {
     "@mercuryworkshop/bare-mux": "2.1.8",

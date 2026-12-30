@@ -238,6 +238,38 @@
     hookProperty(pair[0] && pair[0].prototype, pair[1]);
   });
 
+  // An href can be created by innerHTML, by setAttribute, or by a template that
+  // never goes through the property setters above. The click is the last place
+  // where every one of those paths is visible, so the guard lives there.
+  document.addEventListener(
+    'click',
+    function (event) {
+      var node = event.target;
+      while (node && node.nodeType === 1 && node.tagName !== 'A') node = node.parentNode;
+      if (!node || node.tagName !== 'A') return;
+      var href = node.getAttribute('href');
+      if (!href || /^(?:javascript|mailto|tel|sms|data|blob|about):/i.test(href)) return;
+      var proxied;
+      try {
+        // A path-only URL of ours resolves against the site if it is handed to
+        // new URL with the page as the base, so settle it against our origin.
+        var absolute = href.indexOf(route) === 0 ? selfOrigin + href : href;
+        proxied = toProxy(new URL(absolute, targetUrl()).href);
+      } catch (error) {
+        return;
+      }
+      if (typeof proxied !== 'string' || proxied === node.href) return;
+      if (proxied.indexOf(selfOrigin + route) !== 0) return;
+      event.preventDefault();
+      if (node.target === '_blank') {
+        window.open(proxied);
+      } else {
+        location.assign(proxied);
+      }
+    },
+    true,
+  );
+
   document.addEventListener(
     'submit',
     function (event) {
@@ -281,6 +313,22 @@
   } catch (error) {
     /* not configurable: the server-side rewriting still applies */
   }
+
+  // document.URL and document.documentURI must agree with what location.href
+  // says, or a page that compares them decides it is somewhere else and
+  // navigates itself to the canonical absolute URL.
+  ['URL', 'documentURI'].forEach(function (name) {
+    try {
+      Object.defineProperty(Document.prototype, name, {
+        configurable: true,
+        get: function () {
+          return targetUrl();
+        },
+      });
+    } catch (error) {
+      /* not configurable in this engine */
+    }
+  });
 
   // ---- document.cookie ---------------------------------------------------
 

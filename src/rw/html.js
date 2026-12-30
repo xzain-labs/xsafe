@@ -66,7 +66,7 @@ function rewritePing(value, pageUrl, base) {
 function rewriteRefresh(content, pageUrl, base) {
   const match = /^(\s*[\d.]+\s*;\s*url\s*=\s*)(['"]?)([^'"]+)\2(.*)$/i.exec(String(content));
   if (!match) return null;
-  const rewritten = rewriteRef(pageUrl, match[3]);
+  const rewritten = rewriteRef(pageUrl, match[3], base);
   if (!rewritten) return null;
   return `${match[1]}${match[2]}${rewritten}${match[2]}${match[4]}`;
 }
