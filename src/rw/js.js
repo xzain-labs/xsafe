@@ -133,8 +133,12 @@ export function rewriteJs(code, { base = '', pageUrl = '' } = {}) {
       edits.push({ start: token.start, end: member.end, text: literal(hostname) });
       continue;
     }
-    if (objectName === 'document' && memberName === 'cookie') {
-      edits.push({ start: token.start, end: member.end, text: `${DOC}.cookie` });
+    // document.cookie is left alone here: the shim installs the property on
+    // Document.prototype, which keeps native behaviour for everything that
+    // inspects it rather than reading it.
+
+    if ((objectName === 'window' || objectName === 'self') && memberName === 'origin' && origin) {
+      edits.push({ start: token.start, end: member.end, text: literal(origin) });
       continue;
     }
     if (objectName !== 'document' && memberName === 'location') {

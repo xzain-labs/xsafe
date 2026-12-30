@@ -141,6 +141,13 @@ export async function startOrigin() {
         'content-length': String(MP4.length),
       }, MP4);
     }
+    if (url.pathname === '/manifest.json') {
+      return send(200, { 'content-type': 'application/manifest+json' }, JSON.stringify({
+        name: 'rw test origin',
+        start_url: '/',
+        icons: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }],
+      }));
+    }
     if (url.pathname === '/redirect') {
       return send(302, { location: '/page2.html' }, '');
     }

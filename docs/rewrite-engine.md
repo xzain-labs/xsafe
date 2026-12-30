@@ -68,8 +68,17 @@ Verified on 30 Dec 2026 in Chrome 159:
 - `https://en.wikipedia.org/wiki/Proxy_server` — title "Proxy server - Wikipedia",
   37,096 characters, 2,478 elements, 7 of 11 images (the rest lazy), 0 failed requests.
 - `https://news.ycombinator.com/` — title "Hacker News", 3,997 characters, 0 failures.
-- `https://developer.mozilla.org/…/Elements/video` — renders; a few console
-  errors remain (hydration mismatch, some 404s).
+- `https://developer.mozilla.org/…/Elements/video` — renders, 23k characters.
+  Request-level failures went from 13 to 1 (a 403 from `mdnplay.dev`, an
+  external service refusing us). What fixed them: no trailing slash on a bare
+  origin in an encoded URL (code that concatenates `host + "/path"` was getting
+  `//`), a last-resort route that redirects a path requested from our origin
+  onto the session's proxy path using the referrer, and rewriting web app
+  manifests. Still open: MDN's lit hydration logs "Hydration value mismatch"
+  about eight times. It is the `document.cookie` shim: skipping it removes all
+  of them (`XSAFE_SHIM_SKIP=cookie`), yet the value it returns is the same empty
+  string the native accessor returns, so the mechanism is not the value. The
+  reader is MDN's `MDNLanguageSwitcher.firstUpdated`. Next run's job.
 - `https://www.youtube.com/watch?v=jNQXAC9IVRw` — the watch page renders
   (thumbnails, sidebar, metadata, 1 `<video>` element) and the player shows
   YouTube's own "Sign in to confirm you're not a bot" gate from this datacenter

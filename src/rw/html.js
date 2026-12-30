@@ -71,8 +71,19 @@ function rewriteRefresh(content, pageUrl, base) {
   return `${match[1]}${match[2]}${rewritten}${match[2]}${match[4]}`;
 }
 
-export function shimTag({ base, pageUrl, origin }) {
-  const config = { base, page: pageUrl, origin, route: 'rw' };
+export function shimTag({ base, pageUrl, origin, cookies = '' }) {
+  const config = {
+    base,
+    page: pageUrl,
+    origin,
+    route: 'rw',
+    skip: process.env.XSAFE_SHIM_SKIP || '',
+    trace: process.env.XSAFE_SHIM_TRACE || '',
+    // The jar's contents at serve time: document.cookie has to answer
+    // synchronously, or a page that renders from a cookie sees an empty one and
+    // its hydration mismatches.
+    cookies: cookies || [],
+  };
   return (
     `<script>window.__xsafe=${JSON.stringify(config).replace(/</g, '\\u003c')};</script>` +
     `<script src="${base}/rw/_xsafe/shim.js"></script>`
@@ -85,7 +96,31 @@ export function shimTag({ base, pageUrl, origin }) {
  * `base` is the session prefix (`/<config>/<session>`), `pageUrl` the absolute
  * URL the document came from.
  */
-export function rewriteHtml(html, { base, pageUrl, depth = 0 }) {
+/** Inject the shim only, leaving the document's markup byte for byte as it came. */
+export function injectShimOnly(html, { base, pageUrl, cookies = '' }) {
+  if (typeof html !== 'string' || !html) return html;
+  const tag = shimTag({ base, pageUrl, cookies, origin: (() => {
+    try {
+      const url = new URL(pageUrl);
+      return `${url.protocol}//${url.host}`;
+    } catch {
+      return '';
+    }
+  })() });
+  const head = /<head[^>]*>/i.exec(html);
+  if (head) {
+    const at = head.index + head[0].length;
+    return html.slice(0, at) + tag + html.slice(at);
+  }
+  const htmlTag = /<html[^>]*>/i.exec(html);
+  if (htmlTag) {
+    const at = htmlTag.index + htmlTag[0].length;
+    return `${html.slice(0, at)}<head>${tag}</head>${html.slice(at)}`;
+  }
+  return tag + html;
+}
+
+export function rewriteHtml(html, { base, pageUrl, depth = 0, cookies = '' }) {
   if (typeof html !== 'string' || !html) return html;
   const $ = load(html, { scriptingEnabled: true });
 
@@ -146,7 +181,7 @@ export function rewriteHtml(html, { base, pageUrl, depth = 0 }) {
 
     if (node.attr('srcdoc') !== undefined && depth < 2) {
       const inner = node.attr('srcdoc') || '';
-      node.attr('srcdoc', rewriteHtml(inner, { base, pageUrl: effectiveBase, depth: depth + 1 }));
+      node.attr('srcdoc', rewriteHtml(inner, { base, pageUrl: effectiveBase, depth: depth + 1, cookies }));
     }
 
     const tag = (element.name || '').toLowerCase();
@@ -164,7 +199,7 @@ export function rewriteHtml(html, { base, pageUrl, depth = 0 }) {
   });
 
   // The shim goes first in <head> so it is installed before any page script.
-  const tag = shimTag({ base, pageUrl: effectiveBase, origin: (() => {
+  const tag = shimTag({ base, pageUrl: effectiveBase, cookies, origin: (() => {
     try {
       const url = new URL(effectiveBase);
       return `${url.protocol}//${url.host}`;

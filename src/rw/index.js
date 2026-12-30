@@ -7,6 +7,7 @@ export { rewriteCss } from './css.js';
 export { rewriteJs } from './js.js';
 export { encodeUrl, parseProxyPath, rewriteRef, targetUrl } from './url.js';
 export { createRewriteWsHandler, shimHandler } from './ws.js';
+export { originFallback } from './fallback.js';
 
 /** On by default: this path sits beside the Ultraviolet one and replaces nothing. */
 export function rewriteEnabled() {

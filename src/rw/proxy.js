@@ -5,7 +5,7 @@ import zlib from 'node:zlib';
 import { CookieJar } from '../cookies.js';
 import { isBlocked } from '../blocklist.js';
 import { rewriteCss } from './css.js';
-import { rewriteHtml } from './html.js';
+import { injectShimOnly, rewriteHtml } from './html.js';
 import { rewriteJs } from './js.js';
 import { decodeProxyUrl, encodeWithBase, originOf, rewriteRef } from './url.js';
 
@@ -69,6 +69,7 @@ const DROP_RESPONSE = [
 const TEXT_HTML = /^(?:text\/html|application\/xhtml\+xml)/i;
 const TEXT_CSS = /^text\/css/i;
 const TEXT_JS = /^(?:application\/(?:x-)?javascript|text\/javascript|application\/ecmascript|application\/module)/i;
+const TEXT_MANIFEST = /^application\/manifest\+json/i;
 
 const REWRITE_LIMIT = 16 * 1024 * 1024;
 const BODY_LIMIT = 64 * 1024 * 1024;
@@ -145,6 +146,34 @@ function readAll(stream, cap) {
   });
 }
 
+/**
+ * A web app manifest is JSON, and its icon paths are resolved against the
+ * manifest's own URL. Left alone, the browser asks our origin for
+ * `/favicon-192x192.png` and gets a 404.
+ */
+function rewriteManifest(text, base, pageUrl) {
+  let doc;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const fix = (value) => (typeof value === 'string' ? rewriteRef(pageUrl, value, base) || value : value);
+  if (doc && typeof doc === 'object') {
+    for (const key of ['start_url', 'scope', 'id']) if (key in doc) doc[key] = fix(doc[key]);
+    for (const list of ['icons', 'screenshots', 'shortcuts']) {
+      if (!Array.isArray(doc[list])) continue;
+      for (const entry of doc[list]) {
+        if (entry && typeof entry === 'object' && typeof entry.src === 'string') entry.src = fix(entry.src);
+        if (entry && Array.isArray(entry.icons)) {
+          for (const icon of entry.icons) if (icon && typeof icon.src === 'string') icon.src = fix(icon.src);
+        }
+      }
+    }
+  }
+  return JSON.stringify(doc);
+}
+
 function rewriteLinkHeader(value, pageUrl, base) {
   return String(value)
     .split(/,\s*(?=<)/)
@@ -215,7 +244,7 @@ function sendError(res, status, title, detail = '') {
  * full (text documents we have to change) or piped straight through (media,
  * images, fonts, and anything else whose bytes are already correct).
  */
-export async function proxyRequest(req, res, { base, session, store, log = () => {}, blocklist = null, target, hostHeader = '' }) {
+export async function proxyRequest(req, res, { base, session, store, log = () => {}, blocklist = null, target }) {
   const started = Date.now();
   // Every path we hand back carries the session, so one session's links cannot
   // land in another session's jar.
@@ -308,9 +337,10 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
   const isHtml = TEXT_HTML.test(contentType);
   const isCss = TEXT_CSS.test(contentType);
   const isJs = TEXT_JS.test(contentType);
+  const isManifest = TEXT_MANIFEST.test(contentType) || /\/manifest\.(?:json|webmanifest)$/i.test(new URL(target).pathname);
   const declaredLength = Number(response.headers['content-length'] || 0);
   const tooLargeToRewrite = declaredLength > REWRITE_LIMIT;
-  const needsRewrite = (isHtml || isCss || isJs) && !tooLargeToRewrite;
+  const needsRewrite = (isHtml || isCss || isJs || isManifest) && !tooLargeToRewrite;
 
   if (req.method === 'HEAD' || status === 204 || status === 304) {
     res.writeHead(status, outHeaders);
@@ -366,8 +396,14 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
 
   let output;
   try {
-    if (isHtml) output = rewriteHtml(text, { base: siteBase, pageUrl: target });
+    if (isHtml) {
+      output =
+        process.env.XSAFE_RW_HTML === 'passthrough'
+          ? injectShimOnly(text, { base: siteBase, pageUrl: target, cookies: jar.matching(target) })
+          : rewriteHtml(text, { base: siteBase, pageUrl: target, cookies: jar.matching(target) });
+    }
     else if (isCss) output = rewriteCss(text, { baseUrl: target, base: siteBase });
+    else if (isManifest) output = rewriteManifest(text, siteBase, target) ?? text;
     else output = rewriteJs(text, { base: siteBase, pageUrl: target });
   } catch (err) {
     log('rw_rewrite_error', { target, error: err.message });
@@ -376,7 +412,11 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
 
   const buffer = Buffer.from(output, 'utf8');
   delete outHeaders['content-encoding'];
-  outHeaders['content-type'] = isHtml ? 'text/html; charset=utf-8' : isCss ? 'text/css; charset=utf-8' : `${contentType.split(';')[0]}; charset=utf-8`;
+  outHeaders['content-type'] = isHtml
+    ? 'text/html; charset=utf-8'
+    : isCss
+      ? 'text/css; charset=utf-8'
+      : `${contentType.split(';')[0]}; charset=utf-8`;
   outHeaders['content-length'] = String(buffer.length);
   outHeaders['cache-control'] = outHeaders['cache-control'] || 'no-cache';
   store.recordBytes(session.hash, { bytesDown: buffer.length });

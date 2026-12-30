@@ -14,6 +14,11 @@
   var base = cfg.base;
   var route = base + '/rw/';
   var pageUrl = cfg.page || location.href;
+  var skipped = String(cfg.skip || '').split(',');
+
+  function skip(name) {
+    return skipped.indexOf(name) !== -1;
+  }
   var selfOrigin = location.origin;
 
   function targetUrl() {
@@ -46,7 +51,13 @@
     } catch (error) {
       return input;
     }
-    if (url.origin === selfOrigin && url.pathname.indexOf(route) === 0) return url.href;
+    if (url.origin === selfOrigin) {
+      // Already ours, our own session endpoints, or a path that meant the site
+      // but resolved against us.
+      if (url.pathname.indexOf(route) === 0) return url.href;
+      if (url.pathname.indexOf(base + '/') === 0) return url.href;
+      return proxyFor(new URL(url.pathname + url.search, targetUrl()).href);
+    }
     if (url.protocol !== 'http:' && url.protocol !== 'https:' && url.protocol !== 'ws:' && url.protocol !== 'wss:') {
       return input;
     }
@@ -244,7 +255,7 @@
 
   // ---- origin identity ---------------------------------------------------
 
-  try {
+  if (!skip('domain')) try {
     Object.defineProperty(Document.prototype, 'domain', {
       configurable: true,
       get: function () {
@@ -258,13 +269,28 @@
     /* older engines: server-side rewriting of document.domain still applies */
   }
 
+  // Some code resolves its own URLs against document.baseURI, which would
+  // otherwise be our path.
+  if (!skip('baseURI')) try {
+    Object.defineProperty(Document.prototype, 'baseURI', {
+      configurable: true,
+      get: function () {
+        return targetUrl();
+      },
+    });
+  } catch (error) {
+    /* not configurable: the server-side rewriting still applies */
+  }
+
   // ---- document.cookie ---------------------------------------------------
 
-  var cookieCache = null;
+  var cookieCache = Array.isArray(cfg.cookies) ? cfg.cookies : [];
   var cookiePending = null;
 
+
+
   function loadCookies() {
-    if (cookieCache) return Promise.resolve(cookieCache);
+    if (cookieCache && cookieCache.length) return Promise.resolve(cookieCache);
     if (cookiePending) return cookiePending;
     cookiePending = fetch(selfOrigin + base + '/_cookies?url=' + encodeURIComponent(targetUrl()), {
       credentials: 'omit',
@@ -285,12 +311,32 @@
     return cookiePending;
   }
 
-  function cookieString() {
-    if (!cookieCache) {
-      loadCookies();
-      return '';
+  // A sandboxed iframe has an opaque origin and its own document.cookie throws.
+  // Faking a value there changes what the frame's code does.
+  function cookieBlocked() {
+    try {
+      return self.origin === 'null';
+    } catch (error) {
+      return true;
     }
+  }
+
+  var cookieTraced = 0;
+
+  function cookieString() {
+    if (cfg.trace === 'cookie' && cookieTraced < 3) {
+      cookieTraced += 1;
+      try {
+        console.log('XSAFE_COOKIE_READ ' + new Error().stack);
+      } catch (error) {}
+    }
+    if (cookieBlocked()) throw new DOMException('The document is sandboxed and lacks the allow-same-origin flag.', 'SecurityError');
+    if (!cookieCache || !cookieCache.length) loadCookies();
+    // A browser never shows an HttpOnly cookie to script, so neither do we.
     return cookieCache
+      .filter(function (cookie) {
+        return cookie && !cookie.httpOnly;
+      })
       .map(function (cookie) {
         return cookie.name + '=' + cookie.value;
       })
@@ -298,6 +344,7 @@
   }
 
   function setCookie(value) {
+    if (cookieBlocked()) throw new DOMException('The document is sandboxed and lacks the allow-same-origin flag.', 'SecurityError');
     if (typeof value !== 'string') return;
     var parts = value.split(';');
     var pair = parts.shift() || '';
@@ -335,11 +382,25 @@
     }).catch(function () {});
   }
 
-  Object.defineProperty(xsafe, 'cookie', {
-    configurable: true,
-    get: cookieString,
-    set: setCookie,
+  // Only take over document.cookie when there is something to show. A page
+  // whose jar is empty reads '' either way, and replacing the native accessor
+  // for nothing changes what some frameworks see during hydration.
+  var hasVisibleCookies = cookieCache.some(function (cookie) {
+    return cookie && !cookie.httpOnly;
   });
+
+  if (!skip('cookie') && hasVisibleCookies) {
+    try {
+      Object.defineProperty(Document.prototype, 'cookie', {
+        configurable: true,
+        enumerable: true,
+        get: cookieString,
+        set: setCookie,
+      });
+    } catch (error) {
+      Object.defineProperty(xsafe, 'cookie', { configurable: true, get: cookieString, set: setCookie });
+    }
+  }
   loadCookies();
 
   // ---- location ----------------------------------------------------------
@@ -386,5 +447,5 @@
     };
   }
 
-  xsafe.loc = locationProxy();
+  if (!skip('loc')) xsafe.loc = locationProxy();
 })();

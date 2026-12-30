@@ -11,7 +11,7 @@ import { SessionStore, readInternalToken } from './store.js';
 import { createWorkerApp } from './worker.js';
 import { createWispHandler } from './wisp.js';
 import { Blocklist } from './blocklist.js';
-import { createRewriteWsHandler } from './rw/index.js';
+import { createRewriteWsHandler, originFallback } from './rw/index.js';
 import { isConfigId, slugify, safeEqual, normaliseTarget, ensureAdminToken } from './util.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -290,6 +290,10 @@ export async function startRouter() {
   // ---- dashboard ---------------------------------------------------------
 
   app.use(express.static(path.join(publicDir, 'dashboard'), { index: 'index.html', extensions: ['html'] }));
+
+  // A page rewritten by the server-side engine sometimes asks our origin for a
+  // path it meant for the site. The referrer says which session it belongs to.
+  app.use(originFallback({ store: directStore, log }));
 
   // ---- public routing ----------------------------------------------------
 

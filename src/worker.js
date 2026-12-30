@@ -12,7 +12,7 @@ import { isSessionHash, safeEqual } from './util.js';
 import { CookieJar } from './cookies.js';
 import { readResolvServers, hasDockerResolver, describeDns } from './dns.js';
 import { Blocklist } from './blocklist.js';
-import { mountRewriteRoutes, rewriteEnabled, createRewriteWsHandler } from './rw/index.js';
+import { mountRewriteRoutes, rewriteEnabled, createRewriteWsHandler, originFallback } from './rw/index.js';
 import { summary as rulesSummary, rulesFor } from './rules.js';
 
 /** What the toolbar needs to render the levels and apply cosmetic rules. */
@@ -281,6 +281,8 @@ export function createWorkerApp({ configId, store, base, internalToken = '', log
     const rest = req.originalUrl.slice(prefix.length);
     res.type('html').send(renderLauncher({ configId, base, session: req.params.session, target: rest, short: req.params.session.slice(0, 6) }));
   });
+
+  if (rewriteEnabled()) app.use(originFallback({ base, store, log }));
 
   app.use((req, res) => {
     res.status(404).json({ error: 'not found', path: req.path, config: configId });

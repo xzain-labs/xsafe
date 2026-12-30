@@ -141,6 +141,18 @@ check('coop is dropped', () => assert.equal(cspPage.headers.get('cross-origin-op
 check('coep is dropped', () => assert.equal(cspPage.headers.get('cross-origin-embedder-policy'), null));
 check('harmless headers are kept', () => assert.equal(cspPage.headers.get('x-content-type-options'), 'nosniff'));
 
+// ---- a path asked of our own origin ------------------------------------
+
+const strayResponse = await get(`http://127.0.0.1:${port}/stray.png`, { headers: { referer: pageUrl } });
+check('a stray path is redirected onto the session path', () =>
+  assert.equal(strayResponse.headers.get('location'), `/direct/${session.hash}/rw/http/127.0.0.1:${origin.port}/stray.png`));
+const strayWithoutReferer = await get(`http://127.0.0.1:${port}/stray.png`);
+check('a stray path with no proxied referer is not redirected', () => assert.equal(strayWithoutReferer.headers.get('location'), null));
+
+const manifest = await get(`${site}/manifest.json`);
+const manifestBody = await manifest.json();
+check('manifest icon paths are rewritten', () => assert.match(manifestBody.icons[0].src, new RegExp(`^/direct/${session.hash}/rw/http/127\\.0\\.0\\.1:${origin.port}/icon-192\\.png$`)));
+
 // ---- the browser -------------------------------------------------------
 
 const { default: puppeteer } = await import('puppeteer-core');
