@@ -1,4 +1,49 @@
-import wisp from 'wisp-server-node';
+import { server as wisp, logging } from '@mercuryworkshop/wisp-js/server';
+
+/**
+ * Wisp transport for one config.
+ *
+ * `@mercuryworkshop/wisp-js` replaces `wisp-server-node`, which its own authors
+ * deprecated for security and stability reasons. The server API is a documented
+ * drop-in (`routeRequest`), and it adds the destination controls this project
+ * needed anyway: a port whitelist and a hostname blacklist, so a session cannot
+ * use the proxy to reach the host's own network or a cloud metadata endpoint.
+ */
+
+logging.set_level(logging.WARN);
+
+function parsePorts(value) {
+  const ports = String(value || '')
+    .split(',')
+    .map((entry) => Number(entry.trim()))
+    .filter((port) => Number.isInteger(port) && port > 0 && port < 65536);
+  return ports.length ? ports : [80, 443];
+}
+
+const allowPrivate = process.env.XSAFE_WISP_ALLOW_PRIVATE === '1';
+
+// Everything a public proxy has no business reaching: loopback, RFC1918,
+// link-local (which includes 169.254.169.254, the metadata service), and the
+// unspecified address.
+const PRIVATE_HOSTS = [
+  /^localhost$/i,
+  /^127\./,
+  /^10\./,
+  /^192\.168\./,
+  /^172\.(1[6-9]|2\d|3[01])\./,
+  /^169\.254\./,
+  /^0\.0\.0\.0$/,
+  /^\[?::1\]?$/,
+  /^\[?f[cd][0-9a-f]{2}:/i,
+];
+
+wisp.options.port_whitelist = parsePorts(process.env.XSAFE_WISP_PORTS);
+if (!allowPrivate) wisp.options.hostname_blacklist = PRIVATE_HOSTS;
+
+export const wispOptions = {
+  ports: wisp.options.port_whitelist,
+  allowPrivate,
+};
 
 function byteLength(chunk) {
   if (chunk == null) return 0;
@@ -7,8 +52,6 @@ function byteLength(chunk) {
 }
 
 /**
- * Wisp upgrade handling for one config worker.
- *
  * Every connection is attributed to a session because the session is part of
  * the WebSocket path: `/<config>/<session>/wisp/`. That gives per-session byte
  * accounting without looking inside the tunnel, which is opaque by design (the
@@ -25,7 +68,7 @@ export function createWispHandler({ store, base, log = () => {}, maxConcurrent =
       pathname = new URL(req.url, 'http://xsafe.internal').pathname;
     } catch {
       socket.destroy();
-      return;
+      return true;
     }
 
     const match = pattern.exec(pathname);

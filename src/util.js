@@ -98,16 +98,16 @@ export function formatBytes(n) {
  * editing anything and without the API ever being open by accident.
  */
 export function ensureAdminToken({ dataDir, token = '', fileName = '.admin-token' }) {
-  if (token) return { token, generated: false, file: '' };
+  if (token) return { token, generated: false, file: '', source: 'env (XSAFE_ADMIN_TOKEN)' };
   const file = path.join(dataDir, fileName);
   try {
     const existing = fs.readFileSync(file, 'utf8').trim();
-    if (existing.length >= 16) return { token: existing, generated: false, file };
+    if (existing.length >= 16) return { token: existing, generated: false, file, source: `file (${fileName})` };
   } catch {
     /* generate below */
   }
   const generated = crypto.randomBytes(16).toString('hex');
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(file, `${generated}\n`, { mode: 0o600 });
-  return { token: generated, generated: true, file };
+  return { token: generated, generated: true, file, source: `generated (${fileName})` };
 }

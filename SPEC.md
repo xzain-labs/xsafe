@@ -63,7 +63,7 @@ Cost: one app process per config. At MVP scale that is one pair of containers pe
 
 Ultraviolet (v3) does the rewriting. It is a service worker: it intercepts fetches under its scope, decodes the target URL, and rewrites HTML (parse5), CSS, JS (meriyah + astring), and response headers (CSP, COEP/COOP, frame options). The client bundle patches `fetch`, `XMLHttpRequest`, `WebSocket`, `history` and the like inside proxied pages so site scripts keep working.
 
-The transport is Wisp over WebSocket, driven by `@mercuryworkshop/bare-mux` with the Epoxy transport. Wisp carries raw TCP; TLS to the destination is terminated in the browser's WASM, so the app never holds destination plaintext.
+The transport is Wisp over WebSocket, served by `@mercuryworkshop/wisp-js` (which replaced `wisp-server-node` after its authors deprecated it for security and stability reasons; the server API is a documented drop-in) and driven by `@mercuryworkshop/bare-mux` with the Epoxy transport. Wisp carries raw TCP; TLS to the destination is terminated in the browser's WASM, so the app never holds destination plaintext.
 
 ### 4.4 Per-session Ultraviolet scope
 
@@ -218,7 +218,7 @@ Regression cover: unit tests feed exactly this Proton shape and assert that `Tab
 - **Session hash = bearer token.** Possession is authority. The hash is not guessable (128 bits) and is not derived from anything. Logs show the first 6 characters only.
 - **Admin token.** `XSAFE_ADMIN_TOKEN` gates every `/api` route with `Authorization: Bearer`. Empty token = dev mode, and the server refuses to start with an empty token when `NODE_ENV=production`.
 - **No open relay.** Only configs in the registry are routable; unknown config → 404. The Wisp endpoint requires a valid, non-revoked session.
-- **Upstream surface.** Wisp is raw TCP: a session can reach any host:port the tunnel allows. Mitigations: per-session connection caps (MVP: 64 concurrent, 30/s new), destination port allowlist in §8.5, and the egress container's own firewall. This is a real risk of the architecture and is tracked as a blocker for public exposure.
+- **Upstream surface.** Wisp is raw TCP: a session can reach any host:port the tunnel allows. Controls in place: destination port whitelist (80/443 by default, `XSAFE_WISP_PORTS` to widen), hostname blacklist for loopback, RFC1918, link-local (including the 169.254.169.254 metadata service) and IPv6 ULA — so the proxy cannot be used to reach the host's own network; per-config concurrency cap of 256 Wisp connections. `XSAFE_WISP_ALLOW_PRIVATE=1` lifts the hostname blacklist for local testing only. Bandwidth quotas and a per-session connection cap remain §8.5.
 - **Content is not logged.** Hosts, counts, byte totals, timings only. No URLs with query strings by default (`XSAFE_LOG_QUERY=1` to include them).
 - **Headers.** COOP `same-origin` and COEP `require-corp` are set on all responses, which the service worker and the WASM transport need.
 - **Secrets.** `secrets/` is gitignored except for a README. WireGuard configs are mounted read-only into the egress container and never read by the app.
@@ -283,4 +283,4 @@ Per-session timeline, per-host latency, error rates by status class, session com
 | Cookie/storage gap until §8.1–8.2 | session not portable across browsers | stated plainly in the UI until closed |
 | One app per config | memory cost | §8.4 |
 | `epoxy-transport` 2.1.28 bundles `epoxy-tls` 2.1.18-1, which trusts the compromised eMudhra intermediate CAs (Oct 2026) | traffic to a mis-issued certificate would be accepted | pinned with an npm override to `epoxy-tls >= 2.1.20-1`; upgrade path is `epoxy-transport >= 3.0.2` and is tracked here |
-| Upstream packages are young (`wisp-server-node` is deprecated in favour of `@mercuryworkshop/wisp-js`) | breakage on upgrade | pin versions, single adapter module `src/wisp.js`, migration tracked here |
+| Upstream packages are young | breakage on upgrade | pinned versions, and the transport is isolated in `src/wisp.js` so a swap is one file. `wisp-server-node` was already replaced by `@mercuryworkshop/wisp-js` for this reason. |

@@ -119,9 +119,8 @@ export async function startRouter() {
     return internalToken;
   };
   const admin = ensureAdminToken({ dataDir: config.dataDir, token: config.adminToken });
-  if (admin.generated) {
-    log('admin_token_generated', { file: admin.file });
-  }
+  // Answerable from the log: which token is in force, and where it came from.
+  log('admin_token_source', { source: admin.source, generated: admin.generated, file: admin.file || undefined });
   const directStore = await new SessionStore({ dir: config.dataDir, config: DIRECT_CONFIG.id, log }).load();
   const directApp = createWorkerApp({
     configId: DIRECT_CONFIG.id,

@@ -513,3 +513,25 @@ test('the token hint uses the exec form, which does not depend on the host uid',
   const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
   assert.match(readme, /docker compose exec router cat \/data\/\.admin-token/);
 });
+
+test('the transport is the maintained wisp-js server, with destination limits', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+  assert.equal(pkg.dependencies['wisp-server-node'], undefined, 'wisp-server-node is deprecated by its authors');
+  assert.ok(pkg.dependencies['@mercuryworkshop/wisp-js'], 'wisp-js must be a dependency');
+
+  const source = fs.readFileSync(path.join(rootDir, 'src', 'wisp.js'), 'utf8');
+  assert.match(source, /from '@mercuryworkshop\/wisp-js\/server'/);
+  assert.match(source, /wisp\.options\.port_whitelist/);
+  assert.match(source, /wisp\.options\.hostname_blacklist/);
+  // Private ranges and the metadata address must be blocked by default.
+  assert.match(source, /169\\\.254/);
+  assert.match(source, /192\\\.168/);
+  assert.match(source, /127\\\./);
+  assert.match(source, /XSAFE_WISP_ALLOW_PRIVATE/);
+});
+
+test('the router logs which admin token source is in force', () => {
+  const source = fs.readFileSync(path.join(rootDir, 'src', 'router.js'), 'utf8');
+  assert.match(source, /admin_token_source/);
+  assert.match(source, /source: admin\.source/);
+});
