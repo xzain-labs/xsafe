@@ -54,6 +54,15 @@ Media is streamed: the client's `Range` goes upstream unchanged, and the `206`,
 `Content-Range` and `Accept-Ranges` come back unchanged. Bodies are never
 buffered on that path.
 
+## Middleware order
+
+The engine's last-resort route (`originFallback`) lives inside the app that
+serves a session, never at router level. Mounted in the router it runs before
+the hand-off to that app, so it sees a request that is already a proxied path
+and prefixes it again — every stylesheet then redirects until the browser gives
+up, and the page renders unstyled with no visible error. That is what
+`tests/rw/router.mjs` exists to catch.
+
 ## Verification
 
 `npm run test:rw` (unit) and `node tests/rw/e2e.mjs` (46 checks: real worker,
