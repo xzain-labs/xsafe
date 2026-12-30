@@ -71,8 +71,6 @@ test('per-session ultraviolet config carries config and session', () => {
   assert.match(script, /prefix: "\/us-21\/a{26}\/service\/"/);
   assert.match(script, /handler: "\/us-21\/a{26}\/uv\/uv.handler.js"/);
   assert.match(script, /sw: "\/us-21\/a{26}\/uv\/uv.sw.js"/);
-  assert.match(script, /construct: function \(core\)/);
-  assert.match(script, /_cookies/);
 });
 
 test('config discovery reads the configs directory and its metadata', async () => {

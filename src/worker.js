@@ -8,13 +8,13 @@ import { config } from './env.js';
 import { SessionStore, readInternalToken } from './store.js';
 import { mountEngine } from './uv.js';
 import { attachWisp } from './wisp.js';
-import { isSessionHash, safeEqual, hostOf } from './util.js';
+import { isSessionHash, safeEqual } from './util.js';
 import { CookieJar } from './cookies.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(here, '..', 'public');
 
-function log(event, data = {}) {
+export function logEvent(event, data = {}) {
   console.log(JSON.stringify({ ts: new Date().toISOString(), role: 'worker', event, ...data }));
 }
 
@@ -24,19 +24,14 @@ function escapeHtml(value) {
 
 let launcherTemplate = '';
 
-function renderLauncher({ base, session, target, short }) {
+function renderLauncher({ configId, base, session, target, short }) {
   if (!launcherTemplate) {
     launcherTemplate = fs.readFileSync(path.join(publicDir, 'launch', 'index.html'), 'utf8');
   }
-  const bootstrap = {
-    base,
-    session,
-    target,
-    prefix: `${base}/${session}/service/`,
-  };
+  const bootstrap = { base, session, target, prefix: `${base}/${session}/service/` };
   return launcherTemplate
     .replaceAll('{{BASE}}', escapeHtml(base))
-    .replaceAll('{{CONFIG}}', escapeHtml(config.configId))
+    .replaceAll('{{CONFIG}}', escapeHtml(configId))
     .replaceAll('{{SHORT}}', escapeHtml(short))
     .replaceAll('{{SESSION}}', escapeHtml(session))
     .replaceAll('{{TARGET_TEXT}}', escapeHtml(target || 'xsafe'))
@@ -44,19 +39,15 @@ function renderLauncher({ base, session, target, short }) {
 }
 
 /**
- * The worker owns one config: the proxy engine assets, the launcher pages, the
- * Wisp transport and the session store for that config. It runs inside the
- * network namespace of that config's WireGuard container, so every socket it
- * opens leaves through the tunnel.
+ * One config's whole HTTP surface: the session launcher, the proxy engine
+ * assets, the session-scoped cookie jar and the internal API.
+ *
+ * A standalone worker serves this at `/<config>` from inside that config's
+ * WireGuard namespace. The router serves the `direct` config in-process at
+ * `/direct`, which is the "no tunnel" egress: same code, same session model,
+ * different network position.
  */
-export async function startWorker() {
-  const configId = config.configId;
-  if (!configId) throw new Error('XSAFE_CONFIG is required when XSAFE_ROLE=worker');
-
-  const store = await new SessionStore({ dir: config.dataDir, config: configId, log }).load();
-  const internalToken = config.internalToken || readInternalToken(config.internalTokenFile);
-  const base = `/${configId}`;
-
+export function createWorkerApp({ configId, store, base, internalToken = '', log = logEvent }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', true);
@@ -74,40 +65,41 @@ export async function startWorker() {
     res.status(403).json({ error: 'forbidden' });
   };
 
-  app.get('/internal/sessions', requireInternal, (req, res) => {
+  // Internal API. Mounted twice: at /internal for a standalone worker, and under
+  // <base>/internal so the router can reach the in-process `direct` config with
+  // the same call shape it uses for containerised workers.
+  const internal = express.Router();
+  internal.get('/sessions', (req, res) => {
     res.json({ config: configId, sessions: store.summary() });
   });
 
-  app.post('/internal/sessions', requireInternal, (req, res) => {
+  internal.post('/sessions', (req, res) => {
     const session = store.create({ label: String(req.body?.label || '').slice(0, 64) });
     log('session_created', { config: configId, session: session.hash.slice(0, 6) });
     res.status(201).json({ session });
   });
 
-  app.get('/internal/sessions/:hash', requireInternal, (req, res) => {
+  internal.get('/sessions/:hash', (req, res) => {
     const session = store.get(req.params.hash);
     if (!session) return res.status(404).json({ error: 'unknown session' });
     res.json({ session });
   });
 
-  app.post('/internal/sessions/:hash/revoke', requireInternal, (req, res) => {
+  internal.post('/sessions/:hash/revoke', (req, res) => {
     const session = store.revoke(req.params.hash);
     if (!session) return res.status(404).json({ error: 'unknown session' });
     log('session_revoked', { config: configId, session: session.hash.slice(0, 6) });
     res.json({ session });
   });
 
-  app.delete('/internal/sessions/:hash', requireInternal, (req, res) => {
+  internal.delete('/sessions/:hash', (req, res) => {
     const removed = store.remove(req.params.hash);
     if (!removed) return res.status(404).json({ error: 'unknown session' });
     res.json({ removed: true });
   });
 
-  /**
-   * Quality check: the request leaves from this process, which lives in the
-   * config's egress namespace, so the answer is the egress identity.
-   */
-  app.post('/internal/egress-check', requireInternal, async (req, res) => {
+  /** Quality check: this process's own egress identity. */
+  internal.post('/egress-check', async (req, res) => {
     const started = Date.now();
     const sources = [
       { url: 'https://ipinfo.io/json', pick: (b) => ({ ip: b.ip, country: b.country, org: b.org, city: b.city }) },
@@ -125,11 +117,14 @@ export async function startWorker() {
         if (!picked.ip) continue;
         return res.json({ ok: true, source: source.url, ...picked, ms: Date.now() - started });
       } catch (err) {
-        log('egress_check_failed', { source: source.url, error: err.message });
+        log('egress_check_failed', { config: configId, source: source.url, error: err.message });
       }
     }
     res.status(502).json({ ok: false, error: 'egress check could not reach an IP echo service' });
   });
+
+  app.use('/internal', requireInternal, internal);
+  app.use(`${base}/internal`, requireInternal, internal);
 
   // ---- public, session-scoped routes -------------------------------------
 
@@ -164,13 +159,11 @@ export async function startWorker() {
     const jar = CookieJar.from(store.get(req.session.hash).cookies);
     const url = typeof req.query.url === 'string' ? req.query.url : '';
     if (!url) return res.json({ cookies: jar.toJSON() });
-    let header = '';
     try {
-      header = jar.header(url);
+      return res.json({ cookies: jar.matching(url), header: jar.header(url) });
     } catch {
       return res.status(400).json({ error: 'bad url' });
     }
-    res.json({ cookies: jar.matching(url), header });
   });
 
   app.post(`${base}/:session/_cookies`, (req, res) => {
@@ -198,18 +191,31 @@ export async function startWorker() {
   app.use(`${base}/:session/app`, express.static(path.join(publicDir, 'launch'), { index: false, redirect: false }));
 
   app.get(`${base}/:session`, (req, res) => {
-    res.type('html').send(renderLauncher({ base, session: req.params.session, target: '', short: req.params.session.slice(0, 6) }));
+    res.type('html').send(renderLauncher({ configId, base, session: req.params.session, target: '', short: req.params.session.slice(0, 6) }));
   });
 
   app.get(`${base}/:session/*`, (req, res) => {
     const prefix = `${base}/${req.params.session}/`;
     const rest = req.originalUrl.slice(prefix.length);
-    res.type('html').send(renderLauncher({ base, session: req.params.session, target: rest, short: req.params.session.slice(0, 6) }));
+    res.type('html').send(renderLauncher({ configId, base, session: req.params.session, target: rest, short: req.params.session.slice(0, 6) }));
   });
 
   app.use((req, res) => {
-    res.status(404).json({ error: 'not found', path: req.path });
+    res.status(404).json({ error: 'not found', path: req.path, config: configId });
   });
+
+  return app;
+}
+
+/** A standalone worker: one config, one network namespace, one http server. */
+export async function startWorker() {
+  const configId = config.configId;
+  if (!configId) throw new Error('XSAFE_CONFIG is required when XSAFE_ROLE=worker');
+
+  const store = await new SessionStore({ dir: config.dataDir, config: configId, log: logEvent }).load();
+  const internalToken = config.internalToken || readInternalToken(config.internalTokenFile);
+  const base = `/${configId}`;
+  const app = createWorkerApp({ configId, store, base, internalToken });
 
   const server = http.createServer((req, res) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -217,10 +223,10 @@ export async function startWorker() {
     app(req, res);
   });
 
-  attachWisp(server, { store, base, log });
+  attachWisp(server, { store, base, log: logEvent });
 
   await new Promise((resolve) => server.listen({ port: config.port, host: '0.0.0.0' }, resolve));
-  log('worker_listening', { config: configId, port: config.port, sessions: store.sessions.size });
+  logEvent('worker_listening', { config: configId, port: config.port, sessions: store.sessions.size });
 
   const shutdown = async () => {
     server.close();

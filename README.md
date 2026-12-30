@@ -13,6 +13,7 @@ browser ──► edge (nginx, TLS) ──► app (node: express + UV + wisp) �
 ## What works today (MVP slice)
 
 - One config, one session, one site proxied end to end.
+- A built-in `direct` config that needs no WireGuard at all: `/direct/<session>/<target>` egresses from the server itself, with the same sessions, cookie jar and history.
 - URL shape `/<config>/<session>/<target>`, e.g. `/us-21/a7f3c9/duckduckgo.com`.
 - Per-session server-side records: creation, last seen, request counts, bytes, visited hosts, history.
 - Dashboard: create/revoke sessions, copy session URL, live stats, egress IP check.

@@ -174,6 +174,10 @@ async function reconcile(docker, ctx) {
   const keep = new Set();
   for (const file of files) {
     const id = slugify(file);
+    if (id === 'direct') {
+      log('config_skipped', { file, reason: "'direct' is the built-in no-tunnel config" });
+      continue;
+    }
     if (!isConfigId(id)) {
       log('config_skipped', { file, reason: 'name does not slugify to a valid id' });
       continue;

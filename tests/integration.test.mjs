@@ -75,7 +75,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
   await waitFor(`http://127.0.0.1:${workerPort}/health`);
   const health = await waitFor(`${origin}/health`);
   assert.equal(health.ok, true);
-  assert.deepEqual(health.configs, ['us-21']);
+  assert.deepEqual(health.configs, ['direct', 'us-21']);
 
   await t.test('dashboard and overview answer', async () => {
     const page = await fetch(`${origin}/`);
@@ -83,10 +83,13 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
     assert.match(await page.text(), /xsafe/);
 
     const overview = await (await fetch(`${origin}/api/overview`)).json();
-    assert.equal(overview.configs.length, 1);
-    assert.equal(overview.configs[0].id, 'us-21');
-    assert.equal(overview.configs[0].online, true);
-    assert.equal(overview.configs[0].label, 'US 21');
+    assert.equal(overview.configs.length, 2);
+    const direct = overview.configs.find((c) => c.id === 'direct');
+    const tunnel = overview.configs.find((c) => c.id === 'us-21');
+    assert.equal(direct.online, true);
+    assert.equal(direct.kind, 'direct');
+    assert.equal(tunnel.online, true);
+    assert.equal(tunnel.label, 'US 21');
     assert.deepEqual(overview.sessions, []);
   });
 
@@ -169,6 +172,50 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
     assert.equal(cleared.status, 204);
     const empty = await (await fetch(`${origin}/us-21/${hash}/_cookies`)).json();
     assert.deepEqual(empty.cookies, []);
+  });
+
+  await t.test('the direct config proxies without any tunnel config', async () => {
+    const created = await (
+      await fetch(`${origin}/api/sessions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ config: 'direct', label: 'direct' }),
+      })
+    ).json();
+    const directHash = created.session.hash;
+    assert.equal(created.session.config, 'direct');
+
+    const launcher = await fetch(`${origin}/direct/${directHash}/example.com`);
+    assert.equal(launcher.status, 200);
+    const html = await launcher.text();
+    assert.match(html, new RegExp(`/direct/${directHash}/uv/uv.bundle.js`));
+    assert.match(html, /"base":"\/direct"/);
+
+    const config = await (await fetch(`${origin}/direct/${directHash}/uv/uv.config.js`)).text();
+    assert.match(config, new RegExp(`prefix: "/direct/${directHash}/service/"`));
+
+    const cookies = await fetch(`${origin}/direct/${directHash}/_cookies`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/', cookies: [{ name: 'd', value: '1', domain: 'example.com', path: '/' }] }),
+    });
+    assert.equal(cookies.status, 200);
+    const forUrl = await (await fetch(`${origin}/direct/${directHash}/_cookies?url=${encodeURIComponent('https://example.com/')}`)).json();
+    assert.equal(forUrl.header, 'd=1');
+
+    const beacon = await fetch(`${origin}/direct/${directHash}/_history`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/direct' }),
+    });
+    assert.equal(beacon.status, 204);
+    const detail = await (await fetch(`${origin}/api/sessions/direct/${directHash}`)).json();
+    assert.equal(detail.session.history[0].host, 'example.com');
+    assert.equal(detail.session.cookies.length, 1);
+
+    const friendly = await fetch(`${origin}/direct/example.com`, { redirect: 'manual' });
+    assert.equal(friendly.status, 302);
+    assert.match(friendly.headers.get('location'), /^\/direct\/[a-z2-7]{26}\/example\.com$/);
   });
 
   await t.test('unknown sessions and configs are refused', async () => {

@@ -7,7 +7,9 @@ import httpProxy from 'http-proxy';
 import { fileURLToPath } from 'node:url';
 
 import { config, workerUrl } from './env.js';
-import { readInternalToken } from './store.js';
+import { SessionStore, readInternalToken } from './store.js';
+import { createWorkerApp } from './worker.js';
+import { createWispHandler } from './wisp.js';
 import { isConfigId, slugify, safeEqual, normaliseTarget } from './util.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -48,11 +50,34 @@ export function listConfigs(configsDir = config.configsDir) {
   return configs.sort((a, b) => a.id.localeCompare(b.id));
 }
 
+/**
+ * The default egress: no WireGuard, no container. It is served in-process by
+ * the router, so `/direct/...` leaves from the server's own network and gets
+ * the same sessions, cookie jar and history as any tunnelled config.
+ */
+export const DIRECT_CONFIG = {
+  id: 'direct',
+  file: '',
+  label: 'Direct (no tunnel)',
+  kind: 'direct',
+  expectIp: '',
+  expectCountry: '',
+};
+
+function allConfigs(configsDir = config.configsDir) {
+  return [DIRECT_CONFIG, ...listConfigs(configsDir)];
+}
+
+function resolveWorker(configId) {
+  if (configId === DIRECT_CONFIG.id) return `http://127.0.0.1:${config.port}/direct`;
+  return workerUrl(configId);
+}
+
 async function callWorker(configId, pathname, { method = 'GET', body, token, timeoutMs = 2500 } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(`${workerUrl(configId)}${pathname}`, {
+    const response = await fetch(`${resolveWorker(configId)}${pathname}`, {
       method,
       signal: controller.signal,
       headers: {
@@ -78,6 +103,15 @@ async function callWorker(configId, pathname, { method = 'GET', body, token, tim
 
 export async function startRouter() {
   const internalToken = config.internalToken || readInternalToken(config.internalTokenFile);
+  const directStore = await new SessionStore({ dir: config.dataDir, config: DIRECT_CONFIG.id, log }).load();
+  const directApp = createWorkerApp({
+    configId: DIRECT_CONFIG.id,
+    store: directStore,
+    base: '/direct',
+    internalToken,
+    log,
+  });
+  const handleDirectWisp = createWispHandler({ store: directStore, base: '/direct', log });
   const proxy = httpProxy.createProxyServer({ ws: true, xfwd: true, proxyTimeout: 120000, timeout: 120000 });
 
   proxy.on('error', (err, req, res) => {
@@ -101,7 +135,7 @@ export async function startRouter() {
   app.set('trust proxy', true);
 
   app.get('/health', (req, res) => {
-    res.json({ ok: true, role: 'router', version: config.version, configs: listConfigs().map((c) => c.id) });
+    res.json({ ok: true, role: 'router', version: config.version, configs: allConfigs().map((c) => c.id) });
   });
 
   // ---- admin API ---------------------------------------------------------
@@ -122,7 +156,7 @@ export async function startRouter() {
   app.use('/api', express.json({ limit: '64kb' }), requireAdmin);
 
   app.get('/api/overview', async (req, res) => {
-    const configs = listConfigs();
+    const configs = allConfigs();
     const sessions = [];
     const health = [];
 
@@ -167,7 +201,7 @@ export async function startRouter() {
   });
 
   app.post('/api/sessions', async (req, res) => {
-    const configs = listConfigs();
+    const configs = allConfigs();
     const requested = String(req.body?.config || config.defaultConfig || configs[0]?.id || '');
     if (!configs.some((c) => c.id === requested)) {
       return res.status(400).json({ error: `unknown config: ${requested || '(none provisioned)'}` });
@@ -201,7 +235,7 @@ export async function startRouter() {
   });
 
   app.post('/api/egress-check', async (req, res) => {
-    const configId = String(req.body?.config || config.defaultConfig || listConfigs()[0]?.id || '');
+    const configId = String(req.body?.config || config.defaultConfig || allConfigs()[0]?.id || '');
     if (!configId) return res.status(400).json({ error: 'no config provisioned' });
     const result = await callWorker(configId, '/internal/egress-check', {
       method: 'POST',
@@ -213,7 +247,7 @@ export async function startRouter() {
   });
 
   app.get('/api/configs', (req, res) => {
-    res.json({ configs: listConfigs(), defaultConfig: config.defaultConfig });
+    res.json({ configs: allConfigs(), defaultConfig: config.defaultConfig });
   });
 
   // ---- dashboard ---------------------------------------------------------
@@ -231,9 +265,25 @@ export async function startRouter() {
     );
   };
 
+  // `/direct` is served in-process: the built-in no-tunnel egress. It must sit
+  // before the friendly-URL and proxy routes so /direct/internal/* is not read
+  // as a target.
+  app.get('/direct', (req, res) => res.redirect(302, '/'));
+  app.use((req, res, next) => {
+    if (req.path === '/direct') return directApp(req, res, next);
+    if (!req.path.startsWith('/direct/')) return next();
+    const second = req.path.slice('/direct/'.length).split('/')[0];
+    // Only session, internal and health paths belong to the direct app; anything
+    // else is a target for the friendly-URL route below.
+    if (second === 'internal' || second === 'health' || /^[a-z0-9]{20,64}$/.test(second)) {
+      return directApp(req, res, next);
+    }
+    return next();
+  });
+
   app.get('/:configId', (req, res) => {
     const { configId } = req.params;
-    const known = listConfigs();
+    const known = allConfigs();
     const match = known.find((c) => c.id === configId);
     if (!match) return notFound(res, 'Unknown config.', `Provisioned configs: ${known.map((c) => c.id).join(', ') || 'none yet'}.`);
     res.redirect(302, `/${configId}/`);
@@ -246,7 +296,8 @@ export async function startRouter() {
    */
   const friendly = async (req, res, next) => {
     const { configId, second } = req.params;
-    if (!listConfigs().some((c) => c.id === configId)) return next();
+    if (!allConfigs().some((c) => c.id === configId)) return next();
+    if (second === 'internal' || second === 'health') return next();
     if (/^[a-z0-9]{20,64}$/.test(second)) return next();
 
     const rest = req.originalUrl.slice(`/${configId}/`.length);
@@ -262,7 +313,7 @@ export async function startRouter() {
 
   app.use('/:configId', (req, res) => {
     const configId = req.params.configId;
-    if (!listConfigs().some((c) => c.id === configId)) {
+    if (!allConfigs().some((c) => c.id === configId)) {
       return notFound(res, 'Unknown config.', 'Drop a WireGuard .conf into the configs folder and it will appear here.');
     }
     if (req.path === `/${configId}/` || req.path === `/${configId}`) {
@@ -281,9 +332,10 @@ export async function startRouter() {
   });
 
   server.on('upgrade', (req, socket, head) => {
+    if (handleDirectWisp(req, socket, head)) return;
     const match = /^\/([a-z0-9][a-z0-9-]{0,39})\//.exec(req.url || '');
     const configId = match?.[1];
-    if (!configId || !listConfigs().some((c) => c.id === configId)) {
+    if (!configId || !allConfigs().some((c) => c.id === configId)) {
       socket.destroy();
       return;
     }

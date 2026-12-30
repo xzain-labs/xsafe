@@ -14,11 +14,12 @@ function byteLength(chunk) {
  * accounting without looking inside the tunnel, which is opaque by design (the
  * destination TLS is terminated in the browser, not here).
  */
-export function attachWisp(server, { store, base, log = () => {}, maxConcurrent = 256 }) {
+export function createWispHandler({ store, base, log = () => {}, maxConcurrent = 256 }) {
   const pattern = new RegExp(`^${base}/([a-z0-9]{8,64})/wisp/?$`);
   let concurrent = 0;
 
-  server.on('upgrade', (req, socket, head) => {
+  /** Returns true when the request was a wisp upgrade for this store. */
+  return function handleWisp(req, socket, head) {
     let pathname;
     try {
       pathname = new URL(req.url, 'http://xsafe.internal').pathname;
@@ -28,21 +29,18 @@ export function attachWisp(server, { store, base, log = () => {}, maxConcurrent 
     }
 
     const match = pattern.exec(pathname);
-    if (!match) {
-      socket.destroy();
-      return;
-    }
+    if (!match) return false;
 
     const hash = match[1];
     const session = store.active(hash);
     if (!session) {
       socket.destroy();
-      return;
+      return true;
     }
     if (concurrent >= maxConcurrent) {
       log('wisp_rejected_busy', { config: store.config, session: hash.slice(0, 6) });
       socket.destroy();
-      return;
+      return true;
     }
 
     concurrent += 1;
@@ -89,5 +87,14 @@ export function attachWisp(server, { store, base, log = () => {}, maxConcurrent 
     });
 
     wisp.routeRequest(req, socket, head);
+    return true;
+  };
+}
+
+/** Convenience for a server that only serves one config. */
+export function attachWisp(server, options) {
+  const handle = createWispHandler(options);
+  server.on('upgrade', (req, socket, head) => {
+    if (!handle(req, socket, head)) socket.destroy();
   });
 }

@@ -13,6 +13,7 @@ import puppeteer from 'puppeteer-core';
 const root = path.resolve(import.meta.dirname, '..');
 const chromePath = process.env.CHROME_PATH || '/usr/bin/google-chrome';
 const target = process.env.XSAFE_E2E_TARGET || 'https://example.com';
+const configId = process.env.XSAFE_E2E_CONFIG || 'us-21';
 const expectText = process.env.XSAFE_E2E_EXPECT || '';
 
 if (!fs.existsSync(chromePath)) {
@@ -67,25 +68,25 @@ async function waitFor(url) {
 }
 
 async function main() {
-  start('worker', { XSAFE_CONFIG: 'us-21', PORT: String(workerPort) });
+  if (configId !== 'direct') start('worker', { XSAFE_CONFIG: 'us-21', PORT: String(workerPort) });
   start('router', {
     PORT: String(routerPort),
     XSAFE_WORKER_URL_US_21: `http://127.0.0.1:${workerPort}`,
   });
 
-  await waitFor(`http://127.0.0.1:${workerPort}/health`);
+  if (configId !== 'direct') await waitFor(`http://127.0.0.1:${workerPort}/health`);
   await waitFor(`${origin}/health`);
 
   const created = await (
     await fetch(`${origin}/api/sessions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ config: 'us-21', label: 'e2e' }),
+      body: JSON.stringify({ config: configId, label: 'e2e' }),
     })
   ).json();
   const hash = created.session.hash;
   const prettyTarget = target.replace(/^https?:\/\//, '');
-  const sessionUrl = `${origin}/us-21/${hash}/${prettyTarget}`;
+  const sessionUrl = `${origin}/${configId}/${hash}/${prettyTarget}`;
 
   const browser = await puppeteer.launch({
     executablePath: chromePath,
@@ -99,7 +100,7 @@ async function main() {
     page.on('console', (msg) => console.log(`  [browser:${msg.type()}] ${msg.text()}`));
     page.on('pageerror', (err) => console.log(`  [browser:error] ${err.message}`));
 
-    console.log(`e2e: opening ${sessionUrl}`);
+    console.log(`e2e: opening ${sessionUrl} (config ${configId})`);
     await page.goto(sessionUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
     const frameHandle = await page.waitForSelector('#frame', { timeout: 10000 });
@@ -129,7 +130,7 @@ async function main() {
     if (!address.includes(prettyTarget.split('/')[0])) throw new Error(`address bar did not track the target: ${address}`);
 
     await new Promise((resolve) => setTimeout(resolve, 2500));
-    const detail = await (await fetch(`${origin}/api/sessions/us-21/${hash}`)).json();
+    const detail = await (await fetch(`${origin}/api/sessions/${configId}/${hash}`)).json();
     const stats = detail.session.stats;
     console.log(`e2e: stats requests=${stats.requests} connects=${stats.connects} down=${stats.stats?.bytesDown ?? stats.bytesDown}`);
     if (!stats.connects) throw new Error('no Wisp connection was recorded');
@@ -153,7 +154,7 @@ async function main() {
       { timeout: 45000 },
       expectText,
     );
-    const after = await (await fetch(`${origin}/api/sessions/us-21/${hash}`)).json();
+    const after = await (await fetch(`${origin}/api/sessions/${configId}/${hash}`)).json();
     if (after.session.stats.connects <= stats.connects) {
       throw new Error('the second browser did not reuse the same session');
     }

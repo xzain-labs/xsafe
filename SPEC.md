@@ -75,7 +75,17 @@ Ultraviolet's config declares a `prefix`, and its service worker only handles UR
 
 The launcher registers the worker with `scope: "/<config>/<session>/"`, sets the bare-mux transport to `wss://<host>/<config>/<session>/wisp/`, and navigates to `<prefix><encode(target)>`. Because the worker is registered per scope, a second session is a second worker: independent cookie jar, independent caches, no cross-talk.
 
-### 4.5 URL scheme
+### 4.5 Direct egress (no config)
+
+Traffic with no tunnel config in the path egresses straight from the server. That case is first-class, not a fallback:
+
+- The config id `direct` is always present in the registry, even with an empty `configs/` directory. It has no container, no `.conf` file, and no expected IP.
+- The router serves it in-process: it builds the same worker app (launcher, engine assets, session routes, cookie jar, internal API) at `/direct`, so the direct session has its own hash, cookie jar, history and stats, exactly like a tunnelled one.
+- `/direct/duckduckgo.com` creates a session and redirects to `/direct/<hash>/duckduckgo.com`; `/direct/<hash>/…` proxies; `/direct/<hash>/wisp/` is handled by the router's own upgrade path.
+- The provisioner never creates a container for `direct`; a `direct.conf` in `configs/` is ignored with a log line, because the name is reserved.
+- `POST /api/egress-check {config:"direct"}` returns the server's own egress identity, which is the useful check here: it must match the box, not a VPN.
+
+### 4.6 URL scheme
 
 | Path | Serves |
 | --- | --- |
@@ -83,6 +93,7 @@ The launcher registers the worker with `scope: "/<config>/<session>/"`, sets the
 | `/<config>/<session>/service/<encoded>` | handled by the session's service worker |
 | `/<config>/<session>/uv/*`, `epoxy/*`, `baremux/*` | proxy engine assets |
 | `/<config>/<session>/wisp/` | Wisp WebSocket upgrade |
+| `/direct/…` | built-in direct egress: same routes, no tunnel (§4.5) |
 | `/api/*` | dashboard API |
 | `/` | dashboard |
 
