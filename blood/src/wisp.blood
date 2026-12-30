@@ -1,0 +1,667 @@
+namespace xsafe.wisp
+
+/// The Wisp v2 wire protocol, decoded from the reference server the Node build
+/// uses (@mercuryworkshop/wisp-js 0.5.5, src/packet.mjs). Every packet is a
+/// 5-byte header (type: u8, stream id: u32 little-endian) and a payload.
+pub const PKT_CONNECT: u8 = 0x01
+pub const PKT_DATA: u8 = 0x02
+pub const PKT_CONTINUE: u8 = 0x03
+pub const PKT_CLOSE: u8 = 0x04
+pub const PKT_INFO: u8 = 0x05
+
+pub const STREAM_TCP: u8 = 0x01
+pub const STREAM_UDP: u8 = 0x02
+
+pub const CLOSE_VOLUNTARY: u8 = 0x02
+pub const CLOSE_NETWORK_ERROR: u8 = 0x03
+pub const CLOSE_UNREACHABLE_HOST: u8 = 0x42
+pub const CLOSE_CONN_REFUSED: u8 = 0x44
+pub const CLOSE_HOST_BLOCKED: u8 = 0x48
+
+/// One decoded client packet. `Info` carries no stream.
+pub enum Packet {
+    Connect { id: u32, kind: u8, port: u16, host: str }
+    Data { id: u32, payload: Vec<u8> }
+    Continue { id: u32, remaining: u32 }
+    Close { id: u32, reason: u8 }
+    Info { major: u8, minor: u8 }
+}
+
+fn read_u16_le(b: [u8], at: u64) -> u16 {
+    (b[at].to_u64() | (b[at + 1].to_u64() << 8)).to_u16()
+}
+
+fn read_u32_le(b: [u8], at: u64) -> u32 {
+    (b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)).to_u32()
+}
+
+/// Decodes one packet from the front of `bytes`. `None` means the buffer is too
+/// short or the type byte is unknown, so the caller keeps reading.
+pub fn parse(bytes: [u8]) -> Option<Packet> {
+    if bytes.len() < 5 { return Option.None }
+    let kind = bytes[0]
+    let id = read_u32_le(bytes, 1)
+    let payload = bytes[5..bytes.len()]
+    if kind == PKT_CONNECT {
+        if payload.len() < 3 { return Option.None }
+        let stream_kind = payload[0]
+        let port = read_u16_le(payload, 1)
+        let host = std.text.from_utf8_slice(payload[3..payload.len()]) ?? ""
+        if host.is_empty() { return Option.None }
+        return Option.Some(.Connect { id: id, kind: stream_kind, port: port, host: host })
+    }
+    if kind == PKT_DATA {
+        return Option.Some(.Data { id: id, payload: payload.to_vec() })
+    }
+    if kind == PKT_CONTINUE {
+        if payload.len() < 4 { return Option.None }
+        return Option.Some(.Continue { id: id, remaining: read_u32_le(payload, 0) })
+    }
+    if kind == PKT_CLOSE {
+        let reason = if payload.len() >= 1 { payload[0] } else { CLOSE_VOLUNTARY }
+        return Option.Some(.Close { id: id, reason: reason })
+    }
+    if kind == PKT_INFO {
+        if payload.len() < 2 { return Option.None }
+        return Option.Some(.Info { major: payload[0], minor: payload[1] })
+    }
+    Option.None
+}
+
+fn head(kind: u8, id: u32, extra: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(5 + extra)
+    out.push_byte(kind)
+    out.push_u32_le(id)
+    out
+}
+
+pub fn encode_data(id: u32, payload: [u8]) -> std.bytes.Bytes {
+    let out = head(PKT_DATA, id, payload.len())
+    out.push_bytes(payload)
+    out
+}
+
+pub fn encode_continue(id: u32, remaining: u32) -> std.bytes.Bytes {
+    let out = head(PKT_CONTINUE, id, 4)
+    out.push_u32_le(remaining)
+    out
+}
+
+pub fn encode_close(id: u32, reason: u8) -> std.bytes.Bytes {
+    let out = head(PKT_CLOSE, id, 1)
+    out.push_byte(reason)
+    out
+}
+
+/// The server announces its version first, exactly as wisp-js does. Its INFO
+/// carries the extension descriptors it supports: each one is `id: u8`,
+/// `payload length: u32 little-endian`, then the payload. wisp-js sends the UDP
+/// extension (id 0x01, empty payload) when UDP streams are allowed, which is the
+/// default, so the reference server's INFO is 12 bytes: 05 00000000 02 00 01 00000000.
+pub fn encode_info_udp(major: u8, minor: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(12)
+    out.push_byte(PKT_INFO)
+    out.push_u32_le(0)
+    out.push_byte(major)
+    out.push_byte(minor)
+    out.push_byte(0x01)
+    out.push_u32_le(0)
+    out
+}
+
+pub fn encode_info(major: u8, minor: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_byte(PKT_INFO)
+    out.push_u32_le(0)
+    out.push_byte(major)
+    out.push_byte(minor)
+    out
+}
+
+test "a CONNECT packet decodes with its host and port" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(PKT_CONNECT)
+    raw.push_u32_le(7)
+    raw.push_byte(STREAM_TCP)
+    raw.push_u16_le(443)
+    raw.push_str("duckduckgo.com")
+    let got = parse(raw.view_of()) ?? Packet.Info { major: 0, minor: 0 }
+    match got {
+        .Connect { id, port, host, .. } => {
+            assert id == 7
+            assert port == 443
+            assert host == "duckduckgo.com"
+        }
+        _ => assert false,
+    }
+}
+
+test "DATA round-trips through the encoder" {
+    let payload = std.bytes.of_str("GET / HTTP/1.1\r\n")
+    let framed = encode_data(3, payload.view_of())
+    let got = parse(framed.view_of()) ?? Packet.Info { major: 0, minor: 0 }
+    match got {
+        .Data { id, payload: body } => {
+            assert id == 3
+            assert body.len() == payload.len()
+            assert (std.text.from_utf8_slice(body.view_of()) ?? "") == "GET / HTTP/1.1\r\n"
+        }
+        _ => assert false,
+    }
+}
+
+test "a short buffer is not a packet yet" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(PKT_CONNECT)
+    raw.push_u32_le(1)
+    assert parse(raw.view_of()) is .None
+}
+
+test "CLOSE carries its reason" {
+    let framed = encode_close(9, CLOSE_CONN_REFUSED)
+    let got = parse(framed.view_of()) ?? Packet.Info { major: 0, minor: 0 }
+    match got {
+        .Close { id, reason } => {
+            assert id == 9
+            assert reason == CLOSE_CONN_REFUSED
+        }
+        _ => assert false,
+    }
+}
+
+test "INFO is what the server sends first" {
+    let framed = encode_info(2, 0)
+    let got = parse(framed.view_of()) ?? Packet.Info { major: 0, minor: 0 }
+    match got {
+        .Info { major, minor } => {
+            assert major == 2
+            assert minor == 0
+        }
+        _ => assert false,
+    }
+}
+
+// ---- the proxy loop ------------------------------------------------------
+//
+// One non-blocking poll loop owns the WebSocket and every upstream socket it
+// dials, the same shape pkg/http's own gateway example uses. No thread per
+// stream, so a thousand sessions do not mean a thousand threads.
+
+const WS_SLOT: u64 = 0
+const READ_BYTES: u64 = 32_768
+const MAX_FRAME: u64 = 1_048_576
+const MAX_STREAMS: u64 = 256
+/// How many packets the client may have in flight towards us, as wisp-js sets it.
+const SEND_BUFFER: u32 = 1_048_576
+
+fn watch(slot: u64, interest: std.sys.Interest, fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller)
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    if fds[slot] is .Some(fd) {
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest)?
+    }
+}
+
+fn adopt(move fd: std.os.Fd, interest: std.sys.Interest, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller)
+    -> u64 needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    let slot = fds.len_linear()
+    fds.push_linear(.Some(move fd))
+    if fds[slot] is .Some(held) {
+        std.sys.Poll.register_fd(mut poller, held.borrow(), std.sys.Token { raw: slot }, interest)?
+    }
+    slot
+}
+
+fn drop_fd(slot: u64, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let held = std.mem.replace<Option<std.os.Fd>>(mut fds[slot], .None)
+    if move held is .Some(fd) {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+fn close_all(move fds: Vec<Option<std.os.Fd>>) needs { std.sys.Net } {
+    Vec.drain_with<Option<std.os.Fd>>(move fds) { move held =>
+        if move held is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    }
+}
+
+fn queue_frame(mut tx: std.bytes.Bytes, payload: [u8]) {
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, payload, Option.None)
+    tx.push_bytes(frame.view_of())
+}
+
+/// Appends one wisp DATA packet for `id` to the WebSocket queue.
+fn queue_data(mut tx: std.bytes.Bytes, id: u32, payload: [u8]) {
+    let packet = encode_data(id, payload)
+    queue_frame(mut tx, packet.view_of())
+}
+
+fn queue_close(mut tx: std.bytes.Bytes, id: u32, reason: u8) {
+    let packet = encode_close(id, reason)
+    queue_frame(mut tx, packet.view_of())
+}
+
+/// Reads what is ready on `fd` into `rx`, returning the byte count.
+fn nonblocking(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+}
+
+fn blocking(fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, false)?
+}
+
+fn fill(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> i64 needs { std.sys.Net } fails { std.sys.IoError } {
+    match (try std.sys.Net.recv_upto(fd, mut rx, READ_BYTES)) {
+        .Ok(n) => n.to_i64(),
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { return -1 }
+            fail e
+        },
+    }
+}
+
+/// Writes what slot `slot` has queued; false means the socket is full for now.
+/// The queue is indexed in place: handing a `Bytes` to a by-value parameter
+/// moves it out of the vector, which silently sends nothing.
+fn flush_at(slot: u64, fd: std.os.Fd, mut tx: Vec<std.bytes.Bytes>, mut sent: Vec<u64>)
+    -> bool needs { std.sys.Net } fails { std.sys.IoError }
+{
+    while sent[slot] < tx[slot].len() {
+        match (try std.sys.Net.send_from(fd, tx[slot], sent[slot])) {
+            .Ok(n) => sent[slot] += n,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { return false }
+                fail e
+            },
+        }
+    }
+    true
+}
+
+fn find_slot(sids: Vec<u32>, id: u32) -> Option<u64> {
+    for i in 1..sids.len() {
+        if sids[i] == id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn drop_first(mut rx: std.bytes.Bytes, n: u64) {
+    if n >= rx.len() { rx.clear(); return }
+    let rest = rx.view_of()[n..rx.len()].to_vec()
+    rx.clear()
+    rx.push_bytes(rest.view_of())
+}
+
+const ROLE_WS: u8 = 1
+const ROLE_STREAM: u8 = 2
+const HANDSHAKE_MAX: u64 = 16_384
+
+/// A TCP listener for the wisp port. Loopback by default; the HTTP server is
+/// the only thing that should face the network in this spike.
+pub fn try_listen(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch {
+        _ => return Option.None,
+    }
+    Option.Some(move fd)
+}
+
+fn has_head(rx: [u8]) -> bool {
+    std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n") < rx.len()
+}
+
+fn header_value(head: [u8], name: str) -> Option<str> {
+    let text = std.text.from_utf8_slice(head) ?? ""
+    for line in text.split("\r\n") {
+        let at = line.find(":") ?? 0
+        if at == 0 { continue }
+        let key = line[0..at].trim()
+        if std.text.ascii_lower_str(key) == name {
+            return Option.Some(line[at + 1..line.len()].trim().clone())
+        }
+    }
+    Option.None
+}
+
+/// Reads the upgrade request, answers 101, and returns any bytes that arrived
+/// behind it. The read is blocking on purpose: the client sends its request
+/// immediately after connecting, and this keeps the poll loop free of a
+/// half-open handshake state machine for the spike.
+fn handshake(fd: std.os.Fd) -> Option<(std.bytes.Bytes, bool)> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while !has_head(buf.view_of()) {
+        if buf.len() > HANDSHAKE_MAX { return Option.None }
+        let got = match (try std.sys.Net.recv_upto(fd, mut buf, 8_192)) {
+            .Ok(n) => n,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { continue }
+                fail e
+            },
+        }
+        if got == 0 { return Option.None }
+    }
+    let key = header_value(buf.view_of(), "sec-websocket-key") ?? ""
+    if key.is_empty() { return Option.None }
+    let protocol = header_value(buf.view_of(), "sec-websocket-protocol") ?? ""
+    let v2 = protocol.contains("wisp-v2")
+    let negotiated = if v2 { "\r\nSec-WebSocket-Protocol: wisp-v2" } else { "" }
+    let reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}${negotiated}\r\n\r\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str(reply)
+    let sent: u64 = 0
+    while sent < out.len() {
+        match (try std.sys.Net.send_from(fd, out, sent)) {
+            .Ok(n) => sent += n,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { continue }
+                fail e
+            },
+        }
+    }
+    let head_end = std.bytes.find(buf.view_of(), 0, buf.len(), b"\r\n\r\n") + 4
+    let rest = std.bytes.Bytes.new()
+    if head_end < buf.len() {
+        rest.push_bytes(buf.view_of()[head_end..buf.len()])
+    }
+    Option.Some((move rest, v2))
+}
+
+/// Pushes every WebSocket's queued frames.
+fn flush_ws(mut fds: Vec<Option<std.os.Fd>>, role: Vec<u8>, mut tx: Vec<std.bytes.Bytes>, mut sent: Vec<u64>)
+    needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError }
+{
+    for slot in 1..fds.len_linear() {
+        if role[slot] == ROLE_WS && tx[slot].len() > 0 {
+            let ok = if fds[slot] is .Some(fd) { flush_at(slot, fd, mut tx, mut sent)? } else { true }
+            if ok {
+                tx[slot].clear()
+                sent[slot] = 0
+            }
+        }
+    }
+}
+
+fn close_slot(slot: u64, mut fds: Vec<Option<std.os.Fd>>, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    drop_fd(slot, mut fds, mut poller)
+}
+
+/// Closing a WebSocket takes every stream it opened with it, so a later session
+/// cannot inherit a dead stream that happens to reuse the same id.
+fn close_conn(ws_slot: u64, mut fds: Vec<Option<std.os.Fd>>, role: Vec<u8>, owner: Vec<u64>, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    for i in 1..fds.len_linear() {
+        if role[i] == ROLE_STREAM && owner[i] == ws_slot {
+            drop_fd(i, mut fds, mut poller)
+        }
+    }
+    drop_fd(ws_slot, mut fds, mut poller)
+}
+
+fn accept_all(listener: std.os.Fd, mut fds: Vec<Option<std.os.Fd>>, mut role: Vec<u8>, mut owner: Vec<u64>, mut sid: Vec<u32>, mut rx: Vec<std.bytes.Bytes>, mut tx: Vec<std.bytes.Bytes>, mut sent: Vec<u64>, mut asm: Vec<std.bytes.Bytes>, mut frag: Vec<u8>, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError }
+{
+    loop {
+        let peer = match (try std.sys.Net.accept_nonblocking(listener)) {
+            .Ok(fd) => move fd,
+            .Err(e) => {
+                if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() { return }
+                fail e
+            },
+        }
+        blocking(peer) catch {
+            std.sys.IoError { .. } => { std.sys.Net.close_quiet(move peer); continue }
+        }
+        let early = handshake(peer) catch {
+            std.sys.IoError { .. } => { std.sys.Net.close_quiet(move peer); continue }
+        }
+        let opened = match move early {
+            .Some(pair) => move pair,
+            .None => {
+                std.sys.Net.close_quiet(move peer)
+                continue
+            },
+        }
+        let rest = opened.0
+        let v2 = opened.1
+        let slot = adopt(move peer, std.sys.Interest.of(.Readable), mut fds, mut poller)?
+        if fds[slot] is .Some(held) { nonblocking(held)? }
+        role.push(ROLE_WS)
+        owner.push(slot)
+        sid.push(0)
+        rx.push(move rest)
+        tx.push(std.bytes.Bytes.new())
+        sent.push(0)
+        asm.push(std.bytes.Bytes.new())
+        frag.push(0)
+        // wisp-js announces its version before anything else.
+        if v2 {
+            let hello = encode_info_udp(2, 0)
+            queue_frame(mut tx[slot], hello.view_of())
+        } else {
+            // wisp v1: no INFO exchange. The client counts itself connected once
+            // it sees the CONTINUE for stream 0, so that is the first thing it gets.
+            let cont = encode_continue(0, SEND_BUFFER)
+            queue_frame(mut tx[slot], cont.view_of())
+        }
+        // The reference server sends INFO, waits for the client's INFO, and only
+        // then grants the buffer with CONTINUE. Doing it in that order matters:
+        // a CONTINUE before the client's own INFO is what a real client chokes on.
+    }
+}
+
+/// Reads and answers one WebSocket's frames. Returns false when it is finished.
+/// One whole wisp packet, however it arrived: the client may fragment a message
+/// across frames, so frames are reassembled until `fin` before anything parses.
+fn read_ws(slot: u64, mut fds: Vec<Option<std.os.Fd>>, mut role: Vec<u8>, mut owner: Vec<u64>, mut sid: Vec<u32>, mut rx: Vec<std.bytes.Bytes>, mut tx: Vec<std.bytes.Bytes>, mut sent: Vec<u64>, mut asm: Vec<std.bytes.Bytes>, mut frag: Vec<u8>, mut poller: std.sys.Poller)
+    -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError }
+{
+    // A read error on one WebSocket must not take the whole listener down with it.
+    let got = if fds[slot] is .Some(fd) {
+        fill(fd, mut rx[slot]) catch {
+            std.sys.IoError { .. } => -2
+        }
+    } else { -1 }
+    if got == -2 { return false }
+    if got < 0 { return true }
+    if got == 0 { return false }
+    while true {
+        match http.ws_decode_frame(rx[slot].view_of(), MAX_FRAME) {
+            .Frame { frame, consumed } => {
+                drop_first(mut rx[slot], consumed)
+                if frame.opcode == http.WS_OPCODE_CLOSE { return false }
+                if frame.opcode == http.WS_OPCODE_PING {
+                    let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), Option.None)
+                    tx[slot].push_bytes(pong.view_of())
+                    continue
+                }
+                if frame.opcode == http.WS_OPCODE_BINARY || frame.opcode == http.WS_OPCODE_TEXT {
+                    if frame.fin {
+                        dispatch(frame.payload.view_of(), slot, mut fds, mut role, mut owner, mut sid, mut rx, mut tx, mut sent, mut poller)?
+                    } else {
+                        asm[slot].clear()
+                        asm[slot].push_bytes(frame.payload.view_of())
+                        frag[slot] = 1
+                    }
+                    continue
+                }
+                if frame.opcode == http.WS_OPCODE_CONTINUATION && frag[slot] == 1 {
+                    asm[slot].push_bytes(frame.payload.view_of())
+                    if frame.fin {
+                        frag[slot] = 0
+                        dispatch(asm[slot].view_of(), slot, mut fds, mut role, mut owner, mut sid, mut rx, mut tx, mut sent, mut poller)?
+                    }
+                }
+            },
+            .Incomplete => return true,
+            _ => {
+                std.sys.Stdio.eprintln("wisp: frame decode refused the client's bytes")
+                return false
+            },
+        }
+    }
+    true
+}
+
+fn dispatch(payload: [u8], slot: u64, mut fds: Vec<Option<std.os.Fd>>, mut role: Vec<u8>, mut owner: Vec<u64>, mut sid: Vec<u32>, mut rx: Vec<std.bytes.Bytes>, mut tx: Vec<std.bytes.Bytes>, mut sent: Vec<u64>, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let packet = parse(payload) ?? Packet.Info { major: 0, minor: 0 }
+    match packet {
+        .Info { major: _, minor: _ } => {
+            // The client announced itself; now grant it the send buffer, exactly
+            // as wisp-js does after the handshake completes.
+            let cont = encode_continue(0, SEND_BUFFER)
+            queue_frame(mut tx[slot], cont.view_of())
+        },
+        .Connect { id, kind: _, port, host } => {
+            if owner.len() >= MAX_STREAMS {
+                queue_close(mut tx[slot], id, CLOSE_HOST_BLOCKED)
+                return
+            }
+            let names = std.sys.Dns.resolve(host) catch {
+                _ => { queue_close(mut tx[slot], id, CLOSE_UNREACHABLE_HOST); return }
+            }
+            let addrs = std.sys.SocketAddr.from_dns(names, port) catch {
+                _ => { queue_close(mut tx[slot], id, CLOSE_UNREACHABLE_HOST); return }
+            }
+            if addrs.len() == 0 {
+                queue_close(mut tx[slot], id, CLOSE_UNREACHABLE_HOST)
+                return
+            }
+            let fd = std.sys.Net.connect(addrs[0], Option.None) catch {
+                _ => { queue_close(mut tx[slot], id, CLOSE_CONN_REFUSED); return }
+            }
+            nonblocking(fd) catch {
+                _ => { std.sys.Net.close_quiet(move fd); queue_close(mut tx[slot], id, CLOSE_CONN_REFUSED); return }
+            }
+            let new_slot = adopt(move fd, std.sys.Interest.of(.Readable), mut fds, mut poller)?
+            role.push(ROLE_STREAM)
+            owner.push(slot)
+            sid.push(id)
+            rx.push(std.bytes.Bytes.new())
+            tx.push(std.bytes.Bytes.new())
+            sent.push(0)
+            let _ = new_slot
+        },
+        .Data { id, payload: body } => {
+            if find_stream(role, sid, owner, slot, id) is .Some(target) {
+                tx[target].push_bytes(body.view_of())
+                if fds[target] is .Some(fd) {
+                    let ok = flush_at(target, fd, mut tx, mut sent)?
+                    if !ok {
+                        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: target }, std.sys.Interest.of(.Readable).with(.Writable))?
+                    }
+                }
+            }
+        },
+        .Close { id, reason: _ } => {
+            if find_stream(role, sid, owner, slot, id) is .Some(target) {
+                close_slot(target, mut fds, mut poller)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// A wisp stream id is only unique within its own WebSocket, so the owner is
+/// part of the match: two sessions both use stream 1.
+fn find_stream(role: Vec<u8>, sids: Vec<u32>, owners: Vec<u64>, ws_slot: u64, id: u32) -> Option<u64> {
+    for i in 1..sids.len() {
+        if role[i] == ROLE_STREAM && sids[i] == id && owners[i] == ws_slot {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+/// The wisp listener. One poller owns the listener, every WebSocket and every
+/// upstream socket, so a thousand sessions are a thousand descriptors, not a
+/// thousand threads.
+pub fn serve_all(move listener: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    defer std.sys.Net.close_quiet(move listener)
+    // The listener itself must be non-blocking: `accept_nonblocking` switches the
+    // accepted socket, not the listener, so a blocking listener stalls the loop.
+    nonblocking(listener)?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+
+    let fds = Vec.new_linear<Option<std.os.Fd>>()
+    defer close_all(move fds)
+    fds.push_linear(Option.None)
+    let role: Vec<u8> = [0]
+    let owner: Vec<u64> = [0]
+    let sid: Vec<u32> = [0]
+    let rx: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
+    let tx: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
+    let sent: Vec<u64> = [0]
+    let asm: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new()]
+    let frag: Vec<u8> = [0]
+
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(30_000_000_000))?
+        for e in 0..events.len() {
+            let slot = events[e].token.raw
+            if slot == 0 {
+                accept_all(listener, mut fds, mut role, mut owner, mut sid, mut rx, mut tx, mut sent, mut asm, mut frag, mut poller)?
+                flush_ws(mut fds, role, mut tx, mut sent)?
+                // A client may pipeline its first wisp packets behind the upgrade
+                // request; those bytes are already in the buffer, so no poll event
+                // will ever announce them.
+                for fresh in 1..fds.len_linear() {
+                    if role[fresh] == ROLE_WS && rx[fresh].len() > 0 {
+                        let alive = read_ws(fresh, mut fds, mut role, mut owner, mut sid, mut rx, mut tx, mut sent, mut asm, mut frag, mut poller)?
+                        if !alive { close_slot(fresh, mut fds, mut poller) }
+                    }
+                }
+                flush_ws(mut fds, role, mut tx, mut sent)?
+                continue
+            }
+            if role[slot] == ROLE_WS {
+                let alive = read_ws(slot, mut fds, mut role, mut owner, mut sid, mut rx, mut tx, mut sent, mut asm, mut frag, mut poller)?
+                if !alive {
+                    close_conn(slot, mut fds, role, owner, mut poller)
+                }
+                flush_ws(mut fds, role, mut tx, mut sent)?
+                continue
+            }
+            if role[slot] == ROLE_STREAM {
+                let ws_slot = owner[slot]
+                if events[e].writable {
+                    let ok = if fds[slot] is .Some(fd) { flush_at(slot, fd, mut tx, mut sent)? } else { true }
+                    if fds[slot] is .Some(fd) {
+                        std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable).with(if ok { .Readable } else { .Writable }))?
+                    }
+                }
+                let got = if fds[slot] is .Some(fd) {
+                    fill(fd, mut rx[slot]) catch {
+                        std.sys.IoError { .. } => -2
+                    }
+                } else { -1 }
+                if got == -2 {
+                    queue_close(mut tx[ws_slot], sid[slot], CLOSE_NETWORK_ERROR)
+                    close_slot(slot, mut fds, mut poller)
+                    flush_ws(mut fds, role, mut tx, mut sent)?
+                    continue
+                }
+                if got < 0 { continue }
+                if got == 0 {
+                    queue_close(mut tx[ws_slot], sid[slot], CLOSE_VOLUNTARY)
+                    close_slot(slot, mut fds, mut poller)
+                    flush_ws(mut fds, role, mut tx, mut sent)?
+                    continue
+                }
+                queue_data(mut tx[ws_slot], sid[slot], rx[slot].view_of())
+                rx[slot].clear()
+                flush_ws(mut fds, role, mut tx, mut sent)?
+            }
+        }
+        flush_ws(mut fds, role, mut tx, mut sent)?
+    }
+}

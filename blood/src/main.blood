@@ -1,0 +1,231 @@
+namespace xsafe
+
+/// One proxied session: the hash is the credential, as in the Node build.
+pub struct Session {
+    hash: str
+    config: str
+    created_ms: u64
+    requests: u64
+    bytes: u64
+}
+
+fn content_type(path: str) -> str {
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".json") || path.ends_with(".map") { return "application/json" }
+    if path.ends_with(".wasm") { return "application/wasm" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    "application/octet-stream"
+}
+
+fn safe_relative(path: str) -> bool {
+    if path.is_empty() { return false }
+    if path.starts_with("/") { return false }
+    if path.contains("..") { return false }
+    if path.contains("\\") { return false }
+    true
+}
+
+/// The session launcher, rendered from the same template the Node build uses.
+fn launcher_html(assets: str, config: str, session: str, target: str) -> str needs { std.sys.Fs } {
+    let path = std.path.join(assets, "app/index.html")
+    let template = std.sys.Fs.read_text(path) catch {
+        _ => "<!doctype html><title>xsafe</title><p>launcher template missing",
+    }
+    let prefix = "/${config}/${session}/service/"
+    let bootstrap = "{\"base\":\"/${config}\",\"session\":\"${session}\",\"target\":\"${target}\",\"prefix\":\"${prefix}\",\"wisp\":\"ws://127.0.0.1:8792/\"}"
+    let out = template
+        .replace("{{BASE}}", "/${config}")
+        .replace("{{CONFIG}}", config)
+        .replace("{{SHORT}}", session)
+        .replace("{{SESSION}}", session)
+        .replace("{{TARGET_TEXT}}", if target.is_empty() { "xsafe" } else { target })
+        .replace("{{BOOTSTRAP}}", bootstrap)
+    out
+}
+
+fn uv_config_js(config: str, session: str) -> str {
+    let assets = "/${config}/${session}/uv"
+    let dollar = "$"
+    "self.__uv${dollar}config = { prefix: \"/${config}/${session}/service/\", encodeUrl: Ultraviolet.codec.xor.encode, decodeUrl: Ultraviolet.codec.xor.decode, handler: \"${assets}/uv.handler.js\", client: \"${assets}/uv.client.js\", bundle: \"${assets}/uv.bundle.js\", config: \"${assets}/uv.config.js\", sw: \"${assets}/uv.sw.js\" };"
+}
+
+fn next_hash(counter: Shared<Mutex<u64>>) -> str needs { std.sys.Clock } {
+    let n = Shared.with_mutex(counter, { mut c => c += 1; c })
+    let out = std.bytes.Bytes.new()
+    out.push_u64(std.sys.Clock.now())
+    out.push_byte('-')
+    out.push_u64(n)
+    std.enc.hex_str(out.view_of())
+}
+
+fn create(sessions: Shared<Mutex<Vec<Session>>>, counter: Shared<Mutex<u64>>, config: str) -> Session needs { std.sys.Clock } {
+    let full = next_hash(counter)
+    let made = Session {
+        hash: full[0..12].clone()
+        config: config.clone()
+        created_ms: std.sys.Clock.now() / 1_000_000
+        requests: 0
+        bytes: 0
+    }
+    Shared.with_mutex(sessions, { mut xs => xs.push(made.clone()) })
+    made
+}
+
+fn find(sessions: Shared<Mutex<Vec<Session>>>, hash: str) -> Option<Session> {
+    Shared.with_mutex(sessions, { xs => xs.find({ s => s.hash == hash }) })
+}
+
+fn count(sessions: Shared<Mutex<Vec<Session>>>) -> u64 {
+    Shared.with_mutex(sessions, { xs => xs.len() })
+}
+
+fn touch(sessions: Shared<Mutex<Vec<Session>>>, hash: str, bytes: u64) {
+    Shared.with_mutex(sessions, { mut xs =>
+        for s in mut xs {
+            if s.hash == hash {
+                s.requests += 1
+                s.bytes += bytes
+            }
+        }
+    })
+}
+
+fn serve_asset(assets: str, rel: str) -> http.Response needs { std.sys.Fs } {
+    if !safe_relative(rel) { return http.Response.text(404, "not found\n") }
+    let full = std.path.join(assets, rel)
+    let body = std.sys.Fs.read(full) catch {
+        std.sys.IoError { .. } => { return http.Response.text(404, "not found\n") }
+    }
+    http.Response.bytes(200, move body).with_content_type(content_type(rel))
+}
+
+/// The one WebSocket frame this spike writes: proof that a 101 hand-off reaches a
+/// detached socket and that pkg/http's frame encoder matches a real browser client.
+fn hello_frame() -> std.bytes.Bytes {
+    let payload = std.bytes.of_str("{\"wisp\":\"hello\"}")
+    http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload.view_of(), Option.None)
+}
+
+/// Where the browser engine files (uv, epoxy, baremux, launcher) live: next to
+/// the binary, so the program works from any working directory.
+fn engine_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("XSAFE_ENGINE") is .Some(v) { return v }
+    let candidates = ["./engine", "../engine", "/workspace/xsafe-blood/engine"]
+    for cand in candidates {
+        let there = std.sys.Fs.exists(cand) catch {
+            std.sys.IoError { .. } => false
+        }
+        if there { return cand.clone() }
+    }
+    "./engine"
+}
+
+layer Xsafe.Exchange: http.Exchange needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Env } {
+    let sessions: Shared<Mutex<Vec<Session>>> = Shared.new_mutex<Vec<Session>>([])
+    let counter: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Get, "/api/sessions", 1)?
+        b.add(.Get, "/api/sessions/create", 2)?
+        b.add(.Get, "/*rest", 3)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let raw = std.text.from_utf8_slice(req.path()) ?? ""
+        let path = raw.trim()
+        if meta.route_id == 0 || path == "/health" {
+            return http.Outcome.Reply(http.Response.text(200, "{\"ok\":true,\"role\":\"xsafe-blood\",\"sessions\":${count(sessions)}}\n").with_content_type("application/json"))
+        }
+        if path == "/api/sessions" {
+            let listed = Shared.with_mutex(sessions, { xs => xs.clone() })
+            let body = std.bytes.Bytes.new()
+            body.push_str("{\"sessions\":[")
+            for i in 0..listed.len() {
+                if i > 0 { body.push_byte(',') }
+                body.push_str("{\"hash\":\"${listed[i].hash}\",\"config\":\"${listed[i].config}\",\"requests\":${listed[i].requests},\"bytes\":${listed[i].bytes}}")
+            }
+            body.push_str("]}")
+            return http.Outcome.Reply(http.Response.bytes(200, std.bytes.Bytes.into_vec(move body)).with_content_type("application/json"))
+        }
+        if path == "/api/sessions/create" {
+            let made = create(sessions, counter, "direct")
+            return http.Outcome.Reply(http.Response.text(201, "{\"session\":{\"hash\":\"${made.hash}\",\"config\":\"${made.config}\"}}\n").with_content_type("application/json"))
+        }
+        let trimmed = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+        let parts = trimmed.split("/")
+        if parts.len() < 2 { return http.Outcome.Reply(http.Response.text(404, "not found\n")) }
+        let config = parts[0].clone()
+        let hash = parts[1].clone()
+        if find(sessions, hash) is .None { return http.Outcome.Reply(http.Response.text(404, "unknown session\n")) }
+        if parts.len() >= 3 && parts[2] == "wisp" {
+            let key = req.header("sec-websocket-key") ?? ""
+            if key.is_empty() { return http.Outcome.Reply(http.Response.text(400, "not a websocket handshake\n")) }
+            let head = http.ResponseHead.new(101)
+                .with_header("Upgrade", "websocket") ?? http.ResponseHead.new(101)
+            let head2 = head
+                .with_header("Connection", "Upgrade") ?? http.ResponseHead.new(101)
+            let head3 = head2
+                .with_header("Sec-WebSocket-Accept", http.websocket_accept_key(key)) ?? http.ResponseHead.new(101)
+            return http.Outcome.Upgrade { head: head3 }
+        }
+        if parts.len() == 2 {
+            touch(sessions, hash, 0)
+            return http.Outcome.Reply(http.Response.text(200, launcher_html(engine_root(), config, hash, "")).with_content_type("text/html; charset=utf-8"))
+        }
+        // Keep the rest verbatim: a target may carry its own scheme and slashes.
+        let marker = "/${config}/${hash}/"
+        let at = path.find(marker) ?? 0
+        let joined = if at + marker.len() <= path.len() { path[at + marker.len()..path.len()].clone() } else { "" }
+        if joined == "_stats" {
+            let s2 = find(sessions, hash) ?? Session { hash: "", config: "", created_ms: 0, requests: 0, bytes: 0 }
+            return http.Outcome.Reply(http.Response.text(200, "{\"hash\":\"${s2.hash}\",\"config\":\"${config}\",\"requests\":${s2.requests},\"bytes\":${s2.bytes}}\n").with_content_type("application/json"))
+        }
+        if joined == "uv/uv.config.js" {
+            return http.Outcome.Reply(http.Response.text(200, uv_config_js(config, hash)).with_content_type("text/javascript; charset=utf-8"))
+        }
+        if joined.starts_with("uv/") || joined.starts_with("epoxy/") || joined.starts_with("baremux/") || joined.starts_with("app/") {
+            let answer = serve_asset(engine_root(), joined)
+            if joined == "uv/sw.js" {
+                // The worker lives in uv/ but must control the whole session scope.
+                let allowed = "/${config}/${hash}/"
+                return http.Outcome.Reply(answer.with_added_header("Service-Worker-Allowed", allowed))
+            }
+            return http.Outcome.Reply(answer)
+        }
+        // Anything else under the session is a deep link: same launcher, target set.
+        touch(sessions, hash, 0)
+        http.Outcome.Reply(http.Response.text(200, launcher_html(engine_root(), config, hash, joined)).with_content_type("text/html; charset=utf-8"))
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        // Wisp does not come through here: it has its own listener, because a
+        // long-lived poll loop cannot be spawned from inside this exchange.
+        http.DetachedConn.close(move detached)
+        Option.None
+    }
+}
+
+pub fn main() needs { http.WorkerLane, http.SseHub, http.PipeLane } fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Xsafe.Exchange, http.Ticker.None, http.WorkerLane.None, http.SseHub.None, http.PipeLane.None, std.tasks.PoolTasks } {
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 8791 })?
+        defer handle.release()
+        std.sys.Stdio.eprintln("xsafe (blood): http on 127.0.0.1:8791, wisp on ws://127.0.0.1:8792/, engine at ${engine_root()}")
+        scope {
+            let wisp_task = fork {
+                match (xsafe.wisp.try_listen(8792)) {
+                    .Some(listener) => xsafe.wisp.serve_all(move listener) catch {
+                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("wisp loop stopped: io error"),
+                    },
+                    .None => (),
+                }
+            }
+            defer std.tasks.Task.cancel(move wisp_task)
+            srv.run()?
+        }
+    }
+}
