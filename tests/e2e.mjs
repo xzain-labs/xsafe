@@ -76,11 +76,13 @@ async function main() {
 
   if (configId !== 'direct') await waitFor(`http://127.0.0.1:${workerPort}/health`);
   await waitFor(`${origin}/health`);
+  const adminToken = fs.readFileSync(path.join(dataDir, '.admin-token'), 'utf8').trim();
+  const auth = { authorization: `Bearer ${adminToken}` };
 
   const created = await (
     await fetch(`${origin}/api/sessions`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...auth },
       body: JSON.stringify({ config: configId, label: 'e2e' }),
     })
   ).json();
@@ -130,7 +132,7 @@ async function main() {
     if (!address.includes(prettyTarget.split('/')[0])) throw new Error(`address bar did not track the target: ${address}`);
 
     await new Promise((resolve) => setTimeout(resolve, 2500));
-    const detail = await (await fetch(`${origin}/api/sessions/${configId}/${hash}`)).json();
+    const detail = await (await fetch(`${origin}/api/sessions/${configId}/${hash}`, { headers: auth })).json();
     const stats = detail.session.stats;
     console.log(`e2e: stats requests=${stats.requests} connects=${stats.connects} down=${stats.stats?.bytesDown ?? stats.bytesDown}`);
     if (!stats.connects) throw new Error('no Wisp connection was recorded');
@@ -154,7 +156,7 @@ async function main() {
       { timeout: 45000 },
       expectText,
     );
-    const after = await (await fetch(`${origin}/api/sessions/${configId}/${hash}`)).json();
+    const after = await (await fetch(`${origin}/api/sessions/${configId}/${hash}`, { headers: auth })).json();
     if (after.session.stats.connects <= stats.connects) {
       throw new Error('the second browser did not reuse the same session');
     }

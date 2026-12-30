@@ -45,6 +45,7 @@ export const config = {
   workerPort: Number(process.env.XSAFE_WORKER_PORT || 8081),
   publicBase: (process.env.XSAFE_PUBLIC_BASE || '').replace(/\/+$/, ''),
   version: process.env.XSAFE_VERSION || '0.1.0',
+  gitSha: process.env.XSAFE_GIT_SHA || 'unknown',
   production: process.env.NODE_ENV === 'production',
 };
 

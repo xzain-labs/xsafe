@@ -167,7 +167,7 @@ async function refresh() {
   try {
     const data = await api('/api/overview');
     state.data = data;
-    el('version').textContent = `v${data.version}`;
+    el('version').textContent = `v${data.version}${data.build && data.build !== 'unknown' ? ` · ${data.build}` : ''}`;
     const online = data.configs.filter((c) => c.online).length;
     setGlobalStatus(data.configs.length ? online > 0 : null, `${online}/${data.configs.length} configs online`);
     renderTotals(data.totals);

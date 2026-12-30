@@ -1,19 +1,25 @@
 # xsafe — three services, nothing to configure per config file.
 #
-#   cp .env.example .env          # domain + admin password
+#   cp .env.example .env          # domain + admin password (optional: one is generated)
 #   drop Proton *.conf files into ./configs
-#   docker compose up -d --build
+#   ./scripts/up.sh               # always builds, then up -d
 #
 # The provisioner watches ./configs and creates, for every file, one WireGuard
 # egress container plus one worker container that shares its network namespace.
 
 x-app: &app
   image: xsafe-app
-  build: .
+  build:
+    context: .
+    args:
+      XSAFE_GIT_SHA: ${XSAFE_GIT_SHA:-unknown}
   restart: unless-stopped
   volumes:
     - ./configs:/configs:ro
     - ./data:/data
+    # The entrypoint comes from the repo, not the image, so a fix to it takes
+    # effect with `up -d` and never needs a rebuild.
+    - ./deploy/entrypoint.sh:/usr/local/bin/xsafe-entrypoint:ro
 
 services:
   edge:

@@ -35,11 +35,21 @@ Open `http://localhost:8080/`, create a session, and use the session URL. Direct
 ## Quick start (Docker, with egress)
 
 ```bash
-mkdir -p secrets/wg
-cp /path/to/us-21.conf secrets/wg/us-21.conf     # never commit this file
-cp .env.example .env                             # set XSAFE_ADMIN_TOKEN
-docker compose up --build
+cp /path/to/us-21.conf configs/us-21.conf   # never commit this file
+./scripts/up.sh                             # builds, then starts; always
 ```
+
+`./scripts/up.sh` is the supported path. It always passes `--build`, because
+running `docker compose up -d` against a stale image is the one mistake that
+makes a `git pull` look like it changed nothing. If you prefer compose directly,
+use `docker compose up -d --build` — every time, not only the first.
+
+The entrypoint (`deploy/entrypoint.sh`) is bind-mounted from the repo, so fixes
+to it apply with a plain `up -d`; application code still needs the rebuild.
+
+The dashboard token: set `XSAFE_ADMIN_TOKEN` in `.env`, or leave it empty and
+the router generates one on first start into `data/.admin-token` (mode 0600) and
+logs where it put it.
 
 `docker compose` starts:
 

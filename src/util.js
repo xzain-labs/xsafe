@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
 
@@ -88,4 +90,24 @@ export function formatBytes(n) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   const power = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
   return `${(n / 1024 ** power).toFixed(power === 0 ? 0 : 1)} ${units[power]}`;
+}
+
+/**
+ * Dashboard token. A configured one wins; otherwise one is generated on first
+ * start and kept in the data directory, so a fresh clone is usable without
+ * editing anything and without the API ever being open by accident.
+ */
+export function ensureAdminToken({ dataDir, token = '', fileName = '.admin-token' }) {
+  if (token) return { token, generated: false, file: '' };
+  const file = path.join(dataDir, fileName);
+  try {
+    const existing = fs.readFileSync(file, 'utf8').trim();
+    if (existing.length >= 16) return { token: existing, generated: false, file };
+  } catch {
+    /* generate below */
+  }
+  const generated = crypto.randomBytes(16).toString('hex');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(file, `${generated}\n`, { mode: 0o600 });
+  return { token: generated, generated: true, file };
 }

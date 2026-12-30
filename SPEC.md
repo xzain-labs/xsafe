@@ -105,6 +105,25 @@ Canonicalisation: `/us/duckduckgo.com` (config alias, no session) creates a sess
 - **Ports.** Only `80` is published by default. `443` lives in `deploy/tls.yml`, added with a second `-f`, because a fresh Ubuntu box frequently has something on 443 already (Tailscale's `tailscaled`, another reverse proxy) and a wildcard bind collides with a specific-address listener. `XSAFE_HTTP_PORT`, `XSAFE_HTTPS_PORT` and `XSAFE_BIND_IP` override the defaults; the README documents the collision and how to inspect it with `ss -ltnp`.
 - **Container user.** The app must not run as root, but a named or host-mounted volume at `/data` arrives root-owned and masks the image's build-time `chown`. The entrypoint therefore starts as root, creates `/data`, `/data/wg` and the internal token (0600), chowns them to `node`, then `exec gosu node:node` for the real process. If the container is started with `--user` and cannot write `/data`, it exits with a plain explanation instead of an EACCES stack.
 
+### 4.8 Startup failure modes
+
+Every way an app container can exit on a clean Ubuntu box, what it needs, and what it does now. Three of these only appeared on a real machine, so each one is listed with the condition that triggers it.
+
+| Condition | What it needs | Behaviour now |
+| --- | --- | --- |
+| `/data` exists but is root-owned (bind mount or fresh volume) | entrypoint runs as root, chowns, then `gosu node` | fixed automatically; 0600 token file owned by `node` |
+| container started with `--user` and `/data` not writable by it | that uid must own the mount | exits 1 with one line naming the path; no restart loop of stack traces |
+| `/configs` mounted read-only | never write it | entrypoint does not touch it; router lists zero configs; provisioner logs `configs_unreadable` and continues |
+| internal token not yet created (router boots first) | a shared secret | provisioner creates `data/.internal-token` (0600); router re-reads it lazily instead of calling workers with an empty header; workers answer 403 until it exists, which shows as "offline" in the dashboard, not a crash |
+| `XSAFE_ADMIN_TOKEN` empty | a token for the dashboard | one is generated into `data/.admin-token` (0600) and its path is logged; the API is never open |
+| Docker socket not mounted | `/var/run/docker.sock` | provisioner exits 1 with that sentence |
+| host paths for `/data` or `/configs` unresolvable | the compose bind mounts | provisioner exits 1 naming `XSAFE_HOST_DATA_DIR` / `XSAFE_HOST_CONFIGS_DIR` as the override |
+| port already in use on the host | a free port | Docker reports the bind failure; README documents `XSAFE_HTTP_PORT`, `XSAFE_HTTPS_PORT`, `XSAFE_BIND_IP` and `ss -ltnp` |
+| Caddy config rejected | a valid Caddyfile | both Caddyfiles are validated with `caddy validate` in the test suite |
+| worker started without `XSAFE_CONFIG` | the provisioner always sets it | exits 1 with the variable name |
+| session store file corrupt | a readable JSON document | the bad file is renamed `*.corrupt-<ts>` and the store starts empty; nothing exits |
+| stale image after a pull | a rebuild | `scripts/up.sh` always builds; the dashboard footer shows the build SHA so a stale image is visible |
+
 ## 5. Sessions
 
 ### 5.1 Record

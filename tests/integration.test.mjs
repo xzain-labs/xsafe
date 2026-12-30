@@ -72,8 +72,18 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
   });
 
   const origin = `http://127.0.0.1:${routerPort}`;
+  // The router generates a dashboard token when none is configured; every /api
+  // call has to carry it, which is the point of the check below.
+  let adminToken = '';
+  const apiFetch = (url, options = {}) =>
+    fetch(url, {
+      ...options,
+      headers: { ...(options.headers || {}), ...(adminToken ? { authorization: `Bearer ${adminToken}` } : {}) },
+    });
   await waitFor(`http://127.0.0.1:${workerPort}/health`);
   const health = await waitFor(`${origin}/health`);
+  adminToken = fs.readFileSync(path.join(dataDir, '.admin-token'), 'utf8').trim();
+  assert.match(adminToken, /^[a-f0-9]{32}$/);
   assert.equal(health.ok, true);
   assert.deepEqual(health.configs, ['direct', 'us-21']);
 
@@ -82,7 +92,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
     assert.equal(page.status, 200);
     assert.match(await page.text(), /xsafe/);
 
-    const overview = await (await fetch(`${origin}/api/overview`)).json();
+    const overview = await (await apiFetch(`${origin}/api/overview`)).json();
     assert.equal(overview.configs.length, 2);
     const direct = overview.configs.find((c) => c.id === 'direct');
     const tunnel = overview.configs.find((c) => c.id === 'us-21');
@@ -96,7 +106,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
   let hash;
 
   await t.test('a session can be created through the API', async () => {
-    const response = await fetch(`${origin}/api/sessions`, {
+    const response = await apiFetch(`${origin}/api/sessions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ config: 'us-21', label: 'test' }),
@@ -145,7 +155,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
     });
     assert.equal(beacon.status, 204);
 
-    const detail = await (await fetch(`${origin}/api/sessions/us-21/${hash}`)).json();
+    const detail = await (await apiFetch(`${origin}/api/sessions/us-21/${hash}`)).json();
     assert.equal(detail.session.history[0].host, 'duckduckgo.com');
     assert.equal(detail.session.history[0].path, '/?q=instinct');
   });
@@ -176,7 +186,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
 
   await t.test('the direct config proxies without any tunnel config', async () => {
     const created = await (
-      await fetch(`${origin}/api/sessions`, {
+      await apiFetch(`${origin}/api/sessions`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ config: 'direct', label: 'direct' }),
@@ -209,7 +219,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
       body: JSON.stringify({ url: 'https://example.com/direct' }),
     });
     assert.equal(beacon.status, 204);
-    const detail = await (await fetch(`${origin}/api/sessions/direct/${directHash}`)).json();
+    const detail = await (await apiFetch(`${origin}/api/sessions/direct/${directHash}`)).json();
     assert.equal(detail.session.history[0].host, 'example.com');
     assert.equal(detail.session.cookies.length, 1);
 
@@ -234,10 +244,42 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
   });
 
   await t.test('revoking a session stops it immediately', async () => {
-    const revoke = await fetch(`${origin}/api/sessions/us-21/${hash}/revoke`, { method: 'POST' });
+    const revoke = await apiFetch(`${origin}/api/sessions/us-21/${hash}/revoke`, { method: 'POST' });
     assert.equal(revoke.status, 200);
     const after = await fetch(`${origin}/us-21/${hash}/example.com`);
     assert.equal(after.status, 404);
+  });
+
+  await t.test('with no configured admin token, one is generated instead of leaving the API open', async () => {
+    const prodData = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-prod-data-'));
+    const prod = spawnServer(
+      {
+        ...env,
+        XSAFE_ROLE: 'router',
+        XSAFE_ADMIN_TOKEN: '',
+        NODE_ENV: 'production',
+        XSAFE_DATA_DIR: prodData,
+        PORT: String(workerPort + 4),
+        XSAFE_WORKER_URL_US_21: `http://127.0.0.1:${workerPort}`,
+      },
+      'router-prod',
+    );
+    t.after(() => prod.kill('SIGTERM'));
+    const prodOrigin = `http://127.0.0.1:${workerPort + 4}`;
+    await waitFor(`${prodOrigin}/health`);
+
+    const denied = await fetch(`${prodOrigin}/api/overview`);
+    assert.equal(denied.status, 401);
+
+    const tokenFile = path.join(prodData, '.admin-token');
+    assert.ok(fs.existsSync(tokenFile), 'expected a generated token file');
+    assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600);
+    const generated = fs.readFileSync(tokenFile, 'utf8').trim();
+
+    const allowed = await fetch(`${prodOrigin}/api/overview`, {
+      headers: { authorization: `Bearer ${generated}` },
+    });
+    assert.equal(allowed.status, 200);
   });
 
   await t.test('admin token is enforced when set', async () => {

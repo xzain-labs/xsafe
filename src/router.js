@@ -10,7 +10,7 @@ import { config, workerUrl } from './env.js';
 import { SessionStore, readInternalToken } from './store.js';
 import { createWorkerApp } from './worker.js';
 import { createWispHandler } from './wisp.js';
-import { isConfigId, slugify, safeEqual, normaliseTarget } from './util.js';
+import { isConfigId, slugify, safeEqual, normaliseTarget, ensureAdminToken } from './util.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(here, '..', 'public');
@@ -90,7 +90,7 @@ async function callWorker(configId, pathname, { method = 'GET', body, token, tim
       method,
       signal: controller.signal,
       headers: {
-        'x-xsafe-internal': token,
+        'x-xsafe-internal': token || readInternalToken(config.internalTokenFile),
         ...(body ? { 'content-type': 'application/json' } : {}),
       },
       body: body ? JSON.stringify(body) : undefined,
@@ -111,7 +111,17 @@ async function callWorker(configId, pathname, { method = 'GET', body, token, tim
 }
 
 export async function startRouter() {
-  const internalToken = config.internalToken || readInternalToken(config.internalTokenFile);
+  let internalToken = config.internalToken || readInternalToken(config.internalTokenFile);
+  // The provisioner creates the token; the router may boot first, so re-read it
+  // when it is still missing instead of calling every worker with an empty header.
+  const tokenNow = () => {
+    if (!internalToken) internalToken = readInternalToken(config.internalTokenFile);
+    return internalToken;
+  };
+  const admin = ensureAdminToken({ dataDir: config.dataDir, token: config.adminToken });
+  if (admin.generated) {
+    log('admin_token_generated', { file: admin.file });
+  }
   const directStore = await new SessionStore({ dir: config.dataDir, config: DIRECT_CONFIG.id, log }).load();
   const directApp = createWorkerApp({
     configId: DIRECT_CONFIG.id,
@@ -150,13 +160,14 @@ export async function startRouter() {
   // ---- admin API ---------------------------------------------------------
 
   const requireAdmin = (req, res, next) => {
-    if (!config.adminToken) {
-      if (config.production) return res.status(503).json({ error: 'XSAFE_ADMIN_TOKEN is not set' });
-      return next();
-    }
     const header = req.get('authorization') || '';
     const provided = header.startsWith('Bearer ') ? header.slice(7) : '';
-    if (!safeEqual(provided, config.adminToken)) return res.status(401).json({ error: 'unauthorized' });
+    if (!safeEqual(provided, admin.token)) {
+      return res.status(401).json({
+        error: 'unauthorized',
+        hint: admin.generated ? 'the generated token is in the file named in the router log' : '',
+      });
+    }
     next();
   };
 
@@ -201,7 +212,14 @@ export async function startRouter() {
       { sessions: 0, active: 0, requests: 0, connects: 0, bytesUp: 0, bytesDown: 0 },
     );
 
-    res.json({ version: config.version, defaultConfig: config.defaultConfig, configs: health, sessions, totals });
+    res.json({
+      version: config.version,
+      build: config.gitSha,
+      defaultConfig: config.defaultConfig,
+      configs: health,
+      sessions,
+      totals,
+    });
   });
 
   app.get('/api/sessions/:config/:hash', async (req, res) => {

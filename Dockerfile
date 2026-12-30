@@ -11,6 +11,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends gosu ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
+ARG XSAFE_GIT_SHA=unknown
+ENV XSAFE_GIT_SHA=${XSAFE_GIT_SHA}
+
 WORKDIR /app
 
 COPY package.json package-lock.json* ./

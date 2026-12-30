@@ -28,6 +28,7 @@ import {
   safeEqual,
   normaliseTarget,
   hostOf,
+  ensureAdminToken,
 } from '../src/util.js';
 import { SessionStore } from '../src/store.js';
 import { listConfigs } from '../src/router.js';
@@ -364,4 +365,36 @@ test('the edge picks its Caddyfile from the environment', () => {
 
   const tls = fs.readFileSync(path.join(rootDir, 'deploy', 'tls.yml'), 'utf8');
   assert.match(tls, /XSAFE_CADDYFILE: Caddyfile\.tls/);
+});
+
+test('an admin token is generated once, stored 0600 and reused', () => {
+  const dir = tmpDir('admin');
+  const first = ensureAdminToken({ dataDir: dir });
+  assert.equal(first.generated, true);
+  assert.match(first.token, /^[a-f0-9]{32}$/);
+  assert.equal(fs.statSync(first.file).mode & 0o777, 0o600);
+  assert.equal(fs.readFileSync(first.file, 'utf8').trim(), first.token);
+
+  const second = ensureAdminToken({ dataDir: dir });
+  assert.equal(second.generated, false);
+  assert.equal(second.token, first.token);
+
+  const configured = ensureAdminToken({ dataDir: dir, token: 'from-env' });
+  assert.equal(configured.token, 'from-env');
+  assert.equal(configured.generated, false);
+});
+
+test('the supported start path always rebuilds, and the entrypoint comes from the repo', () => {
+  const scriptPath = path.join(rootDir, 'scripts', 'up.sh');
+  execFileSync('sh', ['-n', scriptPath]);
+  const script = fs.readFileSync(scriptPath, 'utf8');
+  assert.match(script, /docker compose up -d --build/);
+  assert.match(script, /XSAFE_GIT_SHA/);
+
+  const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
+  assert.match(readme, /\.\/scripts\/up\.sh/);
+
+  const compose = fs.readFileSync(path.join(rootDir, 'docker-compose.yml'), 'utf8');
+  assert.match(compose, /\.\/deploy\/entrypoint\.sh:\/usr\/local\/bin\/xsafe-entrypoint:ro/);
+  assert.match(compose, /XSAFE_GIT_SHA/);
 });
