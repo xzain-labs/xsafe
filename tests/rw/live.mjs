@@ -88,6 +88,18 @@ for (const target of urls) {
         scripts: document.scripts.length,
         videos: document.querySelectorAll('video').length,
         forms: document.querySelectorAll('form').length,
+        video: (() => {
+          const v = document.querySelector('video');
+          if (!v) return null;
+          return {
+            src: (v.currentSrc || v.src || '').slice(0, 200),
+            readyState: v.readyState,
+            duration: Number.isFinite(v.duration) ? v.duration : null,
+            error: v.error ? v.error.code + ':' + (v.error.message || '') : '',
+            paused: v.paused,
+            time: v.currentTime,
+          };
+        })(),
       };
     });
     const shot = `/tmp/rw-live-${new URL(target).host.replace(/[^a-z0-9.-]/gi, '_')}.png`;
