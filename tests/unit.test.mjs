@@ -260,7 +260,9 @@ test('the container entrypoint is valid sh, fixes /data and drops privileges', (
   assert.match(script, /Read-only|read-only/);
 
   const dockerfile = fs.readFileSync(path.join(import.meta.dirname, '..', 'Dockerfile'), 'utf8');
-  assert.match(dockerfile, /ENTRYPOINT \["\/usr\/local\/bin\/xsafe-entrypoint"\]/);
+  // Through /bin/sh, so the script's mode can never block container startup.
+  assert.match(dockerfile, /ENTRYPOINT \["\/bin\/sh", "\/usr\/local\/bin\/xsafe-entrypoint"\]/);
+  assert.match(dockerfile, /COPY deploy\/entrypoint\.sh \/usr\/local\/bin\/xsafe-entrypoint/);
   assert.match(dockerfile, /gosu/);
   // Privileges are dropped by the entrypoint, so there is no USER directive
   // that would skip the volume fixup.
@@ -395,8 +397,10 @@ test('the supported start path always rebuilds, and the entrypoint comes from th
   assert.match(readme, /\.\/scripts\/up\.sh/);
 
   const compose = fs.readFileSync(path.join(rootDir, 'docker-compose.yml'), 'utf8');
-  assert.match(compose, /\.\/deploy\/entrypoint\.sh:\/usr\/local\/bin\/xsafe-entrypoint:ro/);
   assert.match(compose, /XSAFE_GIT_SHA/);
+  // The entrypoint is baked into the image, never mounted from the host: a
+  // clone without the exec bit must not be able to break container startup.
+  assert.doesNotMatch(compose, /entrypoint\.sh:\/usr\/local\/bin\/xsafe-entrypoint/);
 });
 
 test('up.sh resolves the docker socket group and fails loudly without a socket', () => {
@@ -477,4 +481,12 @@ test('scripts the docs tell you to run carry the exec bit in git, not just on di
 
   const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
   assert.match(readme, /\.\/scripts\/up\.sh/, 'README must call the script the way it is runnable');
+});
+
+test('up.sh says which commit it is building, and warns about a stale or dirty clone', () => {
+  const script = fs.readFileSync(path.join(rootDir, 'scripts', 'up.sh'), 'utf8');
+  assert.match(script, /building from \$\(git rev-parse --short HEAD/);
+  assert.match(script, /uncommitted changes/);
+  assert.match(script, /behind its upstream/);
+  assert.match(script, /git rev-list --count HEAD\.\.@\{u\}/);
 });

@@ -33,5 +33,9 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
 
 # Starts as root, fixes /data, then execs the app as `node`. The process itself
 # never runs as root; see deploy/entrypoint.sh.
-ENTRYPOINT ["/usr/local/bin/xsafe-entrypoint"]
+# Invoked through /bin/sh so the file's mode can never stop the container:
+# a bind-mounted copy from a fresh clone, a lost exec bit or a restrictive
+# umask all still work. The script is baked in, not mounted, so nothing on the
+# host can shadow it.
+ENTRYPOINT ["/bin/sh", "/usr/local/bin/xsafe-entrypoint"]
 CMD ["node", "src/index.js"]

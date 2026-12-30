@@ -44,8 +44,9 @@ running `docker compose up -d` against a stale image is the one mistake that
 makes a `git pull` look like it changed nothing. If you prefer compose directly,
 use `docker compose up -d --build` — every time, not only the first.
 
-The entrypoint (`deploy/entrypoint.sh`) is bind-mounted from the repo, so fixes
-to it apply with a plain `up -d`; application code still needs the rebuild.
+The entrypoint is baked into the image and invoked through `/bin/sh`, so a
+missing exec bit or a restrictive umask on the host can never stop a container
+from starting. Application code needs the rebuild that `up.sh` always does.
 
 `scripts/up.sh` also reads the Docker socket's group id into `XSAFE_DOCKER_GID`
 (the provisioner needs it, and `docker compose` refuses to start without it).

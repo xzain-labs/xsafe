@@ -45,6 +45,19 @@ mkdir -p configs data
 XSAFE_GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 export XSAFE_GIT_SHA
 
+# A stale clone looks exactly like a broken build, so say which commit is being
+# built before the build starts.
+echo "xsafe: building from $(git rev-parse --short HEAD 2>/dev/null || echo 'unknown commit') ($(git log -1 --format=%s 2>/dev/null || echo 'no git history'))"
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then
+	echo "xsafe: warning: this checkout has uncommitted changes; the build will include them"
+fi
+if git rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+	BEHIND="$(git rev-list --count HEAD..@{u} 2>/dev/null || echo 0)"
+	if [ "${BEHIND:-0}" != "0" ]; then
+		echo "xsafe: warning: this clone is $BEHIND commit(s) behind its upstream; run git pull first"
+	fi
+fi
+
 docker compose up -d --build
 
 echo
