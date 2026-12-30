@@ -19,6 +19,8 @@ services:
   edge:
     image: caddy:2-alpine
     restart: unless-stopped
+    # Caddyfile is chosen by env: plain HTTP by default, HTTPS via deploy/tls.yml.
+    command: ["caddy", "run", "--config", "/etc/caddy/${XSAFE_CADDYFILE:-Caddyfile}", "--adapter", "caddyfile"]
     # Only plain HTTP by default: a fresh box often already has something on
     # 443 (tailscale serve, another reverse proxy), and a first run without a
     # domain does not need TLS. Add deploy/tls.yml to publish 443.
@@ -27,7 +29,7 @@ services:
     environment:
       XSAFE_DOMAIN: ${XSAFE_DOMAIN:-}
     volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./deploy:/etc/caddy:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

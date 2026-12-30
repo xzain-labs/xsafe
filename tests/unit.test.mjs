@@ -4,6 +4,20 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
+
+function findCaddy() {
+  for (const bin of [process.env.CADDY_BIN, 'caddy'].filter(Boolean)) {
+    try {
+      execFileSync(bin, ['version'], { stdio: 'pipe' });
+      return bin;
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  return '';
+}
+const caddyBin = findCaddy();
+const rootDir = path.join(import.meta.dirname, '..');
 import path from 'node:path';
 
 import {
@@ -301,4 +315,53 @@ test('the entrypoint refuses an unwritable data dir with one clear line', () => 
   } finally {
     fs.chmodSync(dir, 0o700);
   }
+});
+
+test('the default edge config is a valid Caddy config with no domain set', {
+  skip: caddyBin ? false : 'no caddy binary (set CADDY_BIN to enable this check)',
+}, () => {
+  execFileSync(caddyBin, ['validate', '--config', path.join(rootDir, 'deploy', 'Caddyfile'), '--adapter', 'caddyfile'], {
+    env: { ...process.env, XSAFE_DOMAIN: '' },
+    stdio: 'pipe',
+  });
+});
+
+test('the TLS edge config is a valid Caddy config with a domain set', {
+  skip: caddyBin ? false : 'no caddy binary (set CADDY_BIN to enable this check)',
+}, () => {
+  execFileSync(caddyBin, ['validate', '--config', path.join(rootDir, 'deploy', 'Caddyfile.tls'), '--adapter', 'caddyfile'], {
+    env: { ...process.env, XSAFE_DOMAIN: 'xsafe.example.com' },
+    stdio: 'pipe',
+  });
+});
+
+test('site directives stay inside the site block, and the address is literal', () => {
+  const httpRaw = fs.readFileSync(path.join(rootDir, 'deploy', 'Caddyfile'), 'utf8');
+  // Comments explain the trap by name; only real config lines are checked.
+  const http = httpRaw
+    .split('\n')
+    .filter((line) => !line.trim().startsWith('#'))
+    .join('\n');
+  const firstCodeLine = http
+    .split('\n')
+    .map((line) => line.trim())
+    .find(Boolean);
+  assert.equal(firstCodeLine, ':80 {');
+  assert.match(http, /:80 \{\n\tencode zstd gzip/);
+  // The trap that broke the edge on a real box: an env-driven address with a
+  // default is empty-but-set under docker compose, which collapses the site
+  // block and makes Caddy read the next line as a global option.
+  assert.doesNotMatch(http, /\{\$[A-Z_]+:[^}]*\}/);
+
+  const tls = fs.readFileSync(path.join(rootDir, 'deploy', 'Caddyfile.tls'), 'utf8');
+  assert.match(tls, /^\{\$XSAFE_DOMAIN\} \{$/m);
+});
+
+test('the edge picks its Caddyfile from the environment', () => {
+  const compose = fs.readFileSync(path.join(rootDir, 'docker-compose.yml'), 'utf8');
+  assert.match(compose, /XSAFE_CADDYFILE:-Caddyfile/);
+  assert.match(compose, /\.\/deploy:\/etc\/caddy:ro/);
+
+  const tls = fs.readFileSync(path.join(rootDir, 'deploy', 'tls.yml'), 'utf8');
+  assert.match(tls, /XSAFE_CADDYFILE: Caddyfile\.tls/);
 });

@@ -1,0 +1,11 @@
+# HTTPS edge config. Selected with XSAFE_CADDYFILE=Caddyfile.tls (deploy/tls.yml).
+#
+# Requires XSAFE_DOMAIN set to a real hostname whose DNS points at this box, and
+# ports 80 and 443 reachable from the internet so the ACME challenge can
+# complete. Caddy obtains and renews the certificate itself.
+{$XSAFE_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy router:8080 {
+		flush_interval -1
+	}
+}

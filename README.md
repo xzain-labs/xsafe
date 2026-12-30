@@ -78,6 +78,13 @@ Overrides, when the defaults collide with something already running:
 | `XSAFE_HTTPS_PORT` | `443` | move HTTPS (only with `deploy/tls.yml`) |
 | `XSAFE_BIND_IP` | `0.0.0.0` | bind to one address instead of every interface |
 
+### Caddy will not start
+
+`unrecognized global option: encode` means the site address expanded to nothing.
+The default `deploy/Caddyfile` uses a literal `:80`, so this only happens if you
+selected the TLS config without a domain: set `XSAFE_DOMAIN` in `.env` before
+using `deploy/tls.yml`, or drop the `-f deploy/tls.yml`.
+
 ### "address already in use" on 443
 
 `failed to bind host port 0.0.0.0:443/tcp: address already in use` means another

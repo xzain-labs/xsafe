@@ -1,5 +1,13 @@
-# Automatic HTTPS when XSAFE_DOMAIN is set; plain HTTP on :80 when it is empty.
-{$XSAFE_DOMAIN::80} {
+# Default edge config: plain HTTP on :80, no domain required.
+#
+# The site address is literal on purpose. An environment-driven address such as
+# {$XSAFE_DOMAIN::80} breaks when the variable is set but empty — which is
+# exactly what docker compose does with ${XSAFE_DOMAIN:-} — because Caddy takes
+# the empty value instead of the default, the address line becomes bare "{", and
+# the parser then reads the next line as a global option.
+#
+# HTTPS lives in Caddyfile.tls, selected with XSAFE_CADDYFILE (see deploy/tls.yml).
+:80 {
 	encode zstd gzip
 	reverse_proxy router:8080 {
 		flush_interval -1
