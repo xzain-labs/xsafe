@@ -4,6 +4,7 @@ import zlib from 'node:zlib';
 
 import { CookieJar } from '../cookies.js';
 import { isBlocked } from '../blocklist.js';
+import { isMediaTarget, MEDIA_PASSTHROUGH_HEADERS } from './media.js';
 import { rewriteCss } from './css.js';
 import { injectShimOnly, rewriteHtml } from './html.js';
 import { rewriteJs } from './js.js';
@@ -340,7 +341,15 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
   const isManifest = TEXT_MANIFEST.test(contentType) || /\/manifest\.(?:json|webmanifest)$/i.test(new URL(target).pathname);
   const declaredLength = Number(response.headers['content-length'] || 0);
   const tooLargeToRewrite = declaredLength > REWRITE_LIMIT;
-  const needsRewrite = (isHtml || isCss || isJs || isManifest) && !tooLargeToRewrite;
+  // A media host is never rewritten, whatever its content type says: a player's
+  // bytes and its signed query string are the request.
+  const media = isMediaTarget(target);
+  const needsRewrite = !media && (isHtml || isCss || isJs || isManifest) && !tooLargeToRewrite;
+  if (media) {
+    for (const name of MEDIA_PASSTHROUGH_HEADERS) {
+      if (response.headers[name] !== undefined) outHeaders[name] = response.headers[name];
+    }
+  }
 
   if (req.method === 'HEAD' || status === 204 || status === 304) {
     res.writeHead(status, outHeaders);

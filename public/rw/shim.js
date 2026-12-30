@@ -388,6 +388,8 @@
   var hasVisibleCookies = cookieCache.some(function (cookie) {
     return cookie && !cookie.httpOnly;
   });
+  if (cfg.cookieMode === 'always') hasVisibleCookies = true;
+  if (cfg.cookieMode === 'empty') cookieCache = [];
 
   if (!skip('cookie') && hasVisibleCookies) {
     try {

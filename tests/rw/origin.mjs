@@ -70,6 +70,9 @@ const CSS = `.body { color: #111; }
 @import "/imported.css";
 `;
 
+let lastQuery = '';
+let mediaHits = 0;
+
 export async function startOrigin() {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://origin.test');
@@ -141,6 +144,40 @@ export async function startOrigin() {
         'content-length': String(MP4.length),
       }, MP4);
     }
+    if (url.pathname === '/videoplayback' || url.pathname === '/videoplayback2') {
+      // A stand-in for a signed media URL: the query string is the signature and
+      // must arrive exactly as it was sent.
+      lastQuery = url.search;
+      mediaHits += 1;
+      if (url.pathname === '/videoplayback' && url.searchParams.get('redirect') === '1') {
+        return send(302, { location: `/videoplayback2${url.search}` }, '');
+      }
+      const range = req.headers.range;
+      if (range) {
+        const match = /bytes=(\d*)-(\d*)/.exec(range);
+        const suffix = match && !match[1] && match[2];
+        const start = suffix ? Math.max(0, MP4.length - Number(match[2])) : match && match[1] ? Number(match[1]) : 0;
+        const end = suffix ? MP4.length - 1 : match && match[2] ? Math.min(Number(match[2]), MP4.length - 1) : MP4.length - 1;
+        const body = MP4.subarray(start, end + 1);
+        return send(206, {
+          'content-type': 'video/mp4',
+          'content-range': `bytes ${start}-${end}/${MP4.length}`,
+          'accept-ranges': 'bytes',
+          'content-length': String(body.length),
+          etag: '"media-standin"',
+        }, body);
+      }
+      return send(200, {
+        'content-type': 'video/mp4',
+        'accept-ranges': 'bytes',
+        'content-length': String(MP4.length),
+        etag: '"media-standin"',
+      }, MP4);
+    }
+    if (url.pathname === '/media-document') {
+      // Served from a media host but as HTML: the flag must still not touch it.
+      return send(200, { 'content-type': 'text/html; charset=utf-8' }, '<!doctype html><title>media document</title><p>untouched</p>');
+    }
     if (url.pathname === '/manifest.json') {
       return send(200, { 'content-type': 'application/manifest+json' }, JSON.stringify({
         name: 'rw test origin',
@@ -176,6 +213,12 @@ export async function startOrigin() {
     wss,
     port,
     origin: `http://127.0.0.1:${port}`,
+    get lastQuery() {
+      return lastQuery;
+    },
+    get mediaHits() {
+      return mediaHits;
+    },
     close: () =>
       new Promise((resolve) => {
         wss.close();

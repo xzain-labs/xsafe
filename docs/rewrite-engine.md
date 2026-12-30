@@ -92,11 +92,38 @@ Verified on 30 Dec 2026 in Chrome 159:
   152, so the check is live and it rejects the identity rather than ignoring
   it. The decisive test is the deployed https origin, not `http://127.0.0.1`.
 
+## The media flag
+
+`XSAFE_RW_MEDIA=1` (off by default) marks the media hosts — `googlevideo.com`,
+`ytimg.com`, `ggpht.com`, `googleusercontent.com`, `youtube-nocookie.com`, plus
+anything in `XSAFE_RW_MEDIA_EXTRA_HOSTS` (comma-separated regexes, for tests).
+For those hosts the engine never rewrites a body, whatever the content type
+says, and passes `accept-ranges`, `content-range`, `content-length`,
+`content-type`, `content-encoding`, `etag`, `last-modified` and `cache-control`
+through exactly as they came. The signed query string is never touched, and the
+redirect chain keeps it.
+
+`node tests/rw/media.mjs` proves the flag against a stand-in origin that serves
+a real ranged MP4 over a signed-looking query string: 18 checks, including
+byte-for-byte query preservation, 206 with an exact `Content-Range`, an
+open-ended range, a HEAD, a redirect that keeps the signature, and an HTML
+response from a media host arriving unrewritten.
+
+The flag is prepared, not proven on YouTube. A real player needs an https
+origin on a real domain; that test has not been run.
+
 ## Known gaps
 
 - YouTube player: player config (`ytInitialPlayerResponse`) is not touched, and
   `googlevideo` media URLs are not special-cased. Next.
 - Pages that use `SharedArrayBuffer`, `blob:` workers, or `import()` with a
   runtime-computed URL are not covered by the shim.
+- MDN's lit hydration logs "Hydration value mismatch" about eight times. Parked
+  deliberately: it is one component (`MDNLanguageSwitcher.firstUpdated`) reading
+  a cookie through `document.cookie`. Skipping the cookie shim removes every
+  mismatch (`XSAFE_SHIM_SKIP=cookie`), but the value it returns is the same
+  empty string the native accessor returns, and installing the property only
+  when the jar has a cookie to show changed nothing. Workaround documented; not
+  fixed.
 - Very large documents with no `Content-Length` over 16 MB are refused rather
   than streamed through the rewriter.

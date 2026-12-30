@@ -79,6 +79,7 @@ export function shimTag({ base, pageUrl, origin, cookies = '' }) {
     route: 'rw',
     skip: process.env.XSAFE_SHIM_SKIP || '',
     trace: process.env.XSAFE_SHIM_TRACE || '',
+    cookieMode: process.env.XSAFE_SHIM_COOKIE_MODE || '',
     // The jar's contents at serve time: document.cookie has to answer
     // synchronously, or a page that renders from a cookie sees an empty one and
     // its hydration mismatches.
