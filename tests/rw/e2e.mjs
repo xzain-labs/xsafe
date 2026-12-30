@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+
+import { startOrigin } from './origin.mjs';
+
+/**
+ * End-to-end check of the server-side engine: one real worker app, one real
+ * origin, real HTTP requests, then a real browser.
+ *
+ * Run: node tests/rw/e2e.mjs
+ */
+
+process.env.XSAFE_DATA_DIR = '/tmp/xsafe-rw-e2e';
+process.env.XSAFE_CONFIGS_DIR = '/tmp/xsafe-rw-e2e-configs';
+
+const results = [];
+function check(name, fn) {
+  try {
+    fn();
+    results.push({ name, ok: true });
+    console.log(`PASS ${name}`);
+  } catch (err) {
+    results.push({ name, ok: false, error: err.message });
+    console.log(`FAIL ${name}: ${err.message}`);
+  }
+}
+
+const { createWorkerApp } = await import('../../src/worker.js');
+const { SessionStore } = await import('../../src/store.js');
+const { Blocklist } = await import('../../src/blocklist.js');
+const { createRewriteWsHandler } = await import('../../src/rw/ws.js');
+
+fs.rmSync('/tmp/xsafe-rw-e2e', { recursive: true, force: true });
+
+const origin = await startOrigin();
+const store = await new SessionStore({ dir: '/tmp/xsafe-rw-e2e', config: 'direct' }).load();
+const session = store.create({ label: 'e2e' });
+const blocklist = new Blocklist({ dataDir: '/tmp/xsafe-rw-e2e' });
+
+const app = createWorkerApp({ configId: 'direct', store, base: '/direct', internalToken: '', blocklist });
+const server = http.createServer((req, res) => app(req, res));
+const handleWs = createRewriteWsHandler({ base: '/direct', store });
+server.on('upgrade', (req, socket, head) => {
+  if (!handleWs(req, socket, head)) socket.destroy();
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const port = server.address().port;
+
+const base = `http://127.0.0.1:${port}/direct/${session.hash}/rw`;
+const site = `${base}/http/127.0.0.1:${origin.port}`;
+const pageUrl = `${site}/index.html`;
+const prefix = `/direct/${session.hash}`;
+
+const get = (url, options = {}) => fetch(url, { redirect: 'manual', ...options });
+
+// ---- milestone 1: a static page through the rewrite ----------------------
+
+const pageResponse = await get(pageUrl);
+const html = await pageResponse.text();
+check('page is served 200', () => assert.equal(pageResponse.status, 200));
+check('title is intact', () => assert.match(html, /<title>rw test origin<\/title>/));
+check('shim is injected before page scripts', () => {
+  const shim = html.indexOf('_xsafe/shim.js');
+  const app = html.indexOf('/app.js');
+  assert.ok(shim > 0 && app > shim, `shim at ${shim}, app at ${app}`);
+});
+check('root-relative stylesheet rewritten', () => assert.match(html, new RegExp(`href="${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/style\\.css"`)));
+check('absolute image rewritten', () => assert.match(html, new RegExp(`src="${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/img/dot\\.png"`)));
+check('integrity removed from proxied stylesheet', () => assert.doesNotMatch(html, /integrity=/));
+check('root-relative link rewritten', () => assert.match(html, new RegExp(`href="${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/page2\\.html"`)));
+check('protocol-relative link rewritten', () => assert.match(html, new RegExp(`href="${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/page2\\.html"`)));
+check('inline style url rewritten', () => assert.match(html, new RegExp(`url\\('?${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/img/dot\\.png'?\\)`)));
+check('video source rewritten', () => assert.match(html, new RegExp(`src="${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/media/sample\\.mp4"`)));
+
+const cssResponse = await get(`${site}/style.css`);
+const css = await cssResponse.text();
+check('css root-relative url rewritten', () => assert.match(css, new RegExp(`url\\(${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/img/dot\\.png\\)`)));
+check('css relative url untouched', () => assert.match(css, /url\(\.\.\/img\/dot\.png\)/));
+check('css absolute url rewritten', () => assert.match(css, new RegExp(`url\\(${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/img/dot\\.png\\)`)));
+check('css @import rewritten', () => assert.match(css, new RegExp(`@import "${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/imported\\.css"`)));
+
+const jsResponse = await get(`${site}/app.js`);
+const js = await jsResponse.text();
+check('js absolute url rewritten', () => assert.match(js, new RegExp(`"${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/api/data\\.json"`)));
+check('js document.domain replaced with the site host', () => assert.match(js, new RegExp(`"127\\.0\\.0\\.1:${origin.port}"`)));
+check('js ws url rewritten', () => assert.match(js, new RegExp(`/direct/${session.hash}/rw/ws/127\\.0\\.0\\.1:${origin.port}/ws`)));
+
+const imageResponse = await get(`${site}/img/dot.png`);
+const imageBytes = Buffer.from(await imageResponse.arrayBuffer());
+check('image bytes pass through unchanged', () => assert.equal(imageBytes.length, fs.statSync('tests/rw/fixtures/dot.png').size));
+check('image content type kept', () => assert.equal(imageResponse.headers.get('content-type'), 'image/png'));
+
+// ---- milestone 2: JSON, POST bodies, cookies, redirects -----------------
+
+const apiResponse = await get(`${site}/api/data.json`);
+const api = await apiResponse.json();
+check('json endpoint reached through the rewrite', () => assert.equal(api.value, 'ok'));
+
+const echoResponse = await get(`${site}/api/echo`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ hello: 'world', n: 42 }),
+});
+const echo = await echoResponse.json();
+check('post body reaches the site intact', () => assert.deepEqual(JSON.parse(echo.body), { hello: 'world', n: 42 }));
+
+await get(`${site}/set-cookie`);
+const whoami = await (await get(`${site}/whoami`)).text();
+check('server-side cookie jar carries the cookie back', () => assert.match(whoami, /rwtest=one/));
+
+const redirect = await get(`${site}/redirect`);
+check('redirect is pointed at our path', () =>
+  assert.equal(redirect.headers.get('location'), `/direct/${session.hash}/rw/http/127.0.0.1:${origin.port}/page2.html`));
+
+// ---- milestone 3: media, Range, streaming -------------------------------
+
+const fullVideo = await get(`${site}/media/sample.mp4`);
+check('video is served with accept-ranges', () => assert.equal(fullVideo.headers.get('accept-ranges'), 'bytes'));
+
+const ranged = await get(`${site}/media/sample.mp4`, { headers: { range: 'bytes=100-299' } });
+const rangedBytes = Buffer.from(await ranged.arrayBuffer());
+check('range request returns 206', () => assert.equal(ranged.status, 206));
+check('range request returns exactly the bytes asked for', () => assert.equal(rangedBytes.length, 200));
+check('content-range is correct', () =>
+  assert.equal(ranged.headers.get('content-range'), `bytes 100-299/${fs.statSync('tests/rw/fixtures/sample.mp4').size}`));
+
+const openEnded = await get(`${site}/media/sample.mp4`, { headers: { range: 'bytes=1000-' } });
+check('open-ended range returns 206', () => assert.equal(openEnded.status, 206));
+
+const suffix = await get(`${site}/media/sample.mp4`, { headers: { range: 'bytes=-100' } });
+const suffixBytes = Buffer.from(await suffix.arrayBuffer());
+check('suffix range returns the last bytes', () => assert.equal(suffixBytes.length, 100));
+
+// ---- milestone 4: headers that would block us ---------------------------
+
+const cspPage = await get(`${site}/csp.html`);
+check('csp header is dropped', () => assert.equal(cspPage.headers.get('content-security-policy'), null));
+check('x-frame-options is dropped', () => assert.equal(cspPage.headers.get('x-frame-options'), null));
+check('coop is dropped', () => assert.equal(cspPage.headers.get('cross-origin-opener-policy'), null));
+check('coep is dropped', () => assert.equal(cspPage.headers.get('cross-origin-embedder-policy'), null));
+check('harmless headers are kept', () => assert.equal(cspPage.headers.get('x-content-type-options'), 'nosniff'));
+
+// ---- the browser -------------------------------------------------------
+
+const { default: puppeteer } = await import('puppeteer-core');
+
+const browser = await puppeteer.launch({
+  executablePath: '/usr/bin/google-chrome',
+  headless: true,
+  args: ['--no-sandbox', '--disable-dev-shm-usage', '--autoplay-policy=no-user-gesture-required'],
+});
+const browserReport = {};
+try {
+  const page = await browser.newPage();
+  await page.setViewport({ width: 900, height: 700 });
+  const errors = [];
+  const requests = [];
+  page.on('pageerror', (err) => errors.push(String(err)));
+  page.on('request', (req) => requests.push(req.url()));
+  page.on('requestfailed', (req) => errors.push(`failed ${req.url()} ${req.failure()?.errorText}`));
+  await page.goto(pageUrl, { waitUntil: 'networkidle2', timeout: 30000 });
+  await page.waitForFunction(
+    () =>
+      ['js-out', 'fetch-out', 'ws-out', 'domain-out'].every((id) => {
+        const el = document.getElementById(id);
+        return el && !/waiting/.test(el.textContent);
+      }),
+    { timeout: 20000 },
+  ).catch(() => {});
+  browserReport.title = await page.title();
+  browserReport.text = await page.evaluate(() => ({
+    heading: document.getElementById('heading')?.textContent,
+    js: document.getElementById('js-out')?.textContent,
+    fetch: document.getElementById('fetch-out')?.textContent,
+    ws: document.getElementById('ws-out')?.textContent,
+    domain: document.getElementById('domain-out')?.textContent,
+    dotNaturalWidth: document.getElementById('dot')?.naturalWidth,
+    styledBackground: getComputedStyle(document.getElementById('styled')).backgroundImage,
+    videoReadyState: document.getElementById('video')?.readyState,
+    videoDuration: document.getElementById('video')?.duration,
+    linkHref: document.getElementById('root')?.href,
+  }));
+  browserReport.errors = errors;
+  browserReport.requests = requests;
+  await page.screenshot({ path: '/tmp/rw-browser.png', fullPage: false });
+
+  const cspPageTab = await browser.newPage();
+  await cspPageTab.goto(`${site}/csp.html`, { waitUntil: 'domcontentloaded', timeout: 20000 });
+  browserReport.cspTitle = await cspPageTab.title();
+  await cspPageTab.close();
+} finally {
+  await browser.close();
+}
+
+check('browser: title comes from the site', () => assert.equal(browserReport.title, 'rw test origin'));
+check('browser: page scripts ran', () => assert.equal(browserReport.text.heading, 'rw test origin'));
+check('browser: fetch to a root-relative path worked', () => assert.equal(browserReport.text.fetch, 'fetch:ok'));
+check('browser: absolute URL in a script worked', () => assert.equal(browserReport.text.js, 'absolute:ok'));
+check('browser: document.domain and location.host are the site', () =>
+  assert.equal(browserReport.text.domain, `127.0.0.1|127.0.0.1:${origin.port}`));
+check('browser: websocket echoed through us', () => assert.equal(browserReport.text.ws, 'ws:echo:hello'));
+check('browser: image rendered', () => assert.equal(browserReport.text.dotNaturalWidth, 8));
+check('browser: inline style url resolved', () => assert.match(browserReport.text.styledBackground, /dot\.png/));
+check('browser: video is playable', () => assert.ok(browserReport.text.videoReadyState >= 1));
+check('browser: video duration read', () => assert.ok(browserReport.text.videoDuration > 2));
+check('browser: no page errors', () => assert.deepEqual(browserReport.errors, []));
+check('browser: csp page script ran', () => assert.equal(browserReport.cspTitle, 'csp ran'));
+
+console.log('\nbrowser report:', JSON.stringify(browserReport, null, 2));
+
+await origin.close();
+server.close();
+await store.close();
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
+if (failed.length) {
+  for (const item of failed) console.log(`  - ${item.name}: ${item.error}`);
+  process.exit(1);
+}

@@ -11,6 +11,7 @@ import { SessionStore, readInternalToken } from './store.js';
 import { createWorkerApp } from './worker.js';
 import { createWispHandler } from './wisp.js';
 import { Blocklist } from './blocklist.js';
+import { createRewriteWsHandler } from './rw/index.js';
 import { isConfigId, slugify, safeEqual, normaliseTarget, ensureAdminToken } from './util.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -132,6 +133,7 @@ export async function startRouter() {
     log,
     blocklist: directBlocklist,
   });
+  const handleDirectRewriteWs = createRewriteWsHandler({ base: '/direct', store: directStore, log });
   const handleDirectWisp = createWispHandler({
     store: directStore,
     base: '/direct',
@@ -368,6 +370,7 @@ export async function startRouter() {
 
   server.on('upgrade', (req, socket, head) => {
     if (handleDirectWisp(req, socket, head)) return;
+    if (handleDirectRewriteWs(req, socket, head)) return;
     const match = /^\/([a-z0-9][a-z0-9-]{0,39})\//.exec(req.url || '');
     const configId = match?.[1];
     if (!configId || !allConfigs().some((c) => c.id === configId)) {

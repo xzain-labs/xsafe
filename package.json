@@ -12,13 +12,17 @@
     "dev": "node scripts/dev.mjs",
     "test": "node --test tests/unit.test.mjs tests/integration.test.mjs",
     "test:e2e": "node tests/e2e.mjs",
-    "test:all": "npm test && npm run test:e2e"
+    "test:all": "npm test && npm run test:e2e",
+    "test:rw": "node tests/rw/e2e.mjs",
+    "test:rw:live": "node tests/rw/live.mjs"
   },
   "dependencies": {
     "@mercuryworkshop/bare-mux": "2.1.8",
     "@mercuryworkshop/epoxy-transport": "2.1.28",
     "@mercuryworkshop/wisp-js": "0.5.5",
     "@titaniumnetwork-dev/ultraviolet": "3.2.10",
+    "acorn": "^8.14.0",
+    "cheerio": "^1.0.0",
     "dockerode": "4.0.4",
     "express": "4.21.2",
     "http-proxy": "1.18.1",

@@ -7,11 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { config } from './env.js';
 import { SessionStore, readInternalToken } from './store.js';
 import { mountEngine } from './uv.js';
-import { attachWisp } from './wisp.js';
+import { createWispHandler } from './wisp.js';
 import { isSessionHash, safeEqual } from './util.js';
 import { CookieJar } from './cookies.js';
 import { readResolvServers, hasDockerResolver, describeDns } from './dns.js';
 import { Blocklist } from './blocklist.js';
+import { mountRewriteRoutes, rewriteEnabled, createRewriteWsHandler } from './rw/index.js';
 import { summary as rulesSummary, rulesFor } from './rules.js';
 
 /** What the toolbar needs to render the levels and apply cosmetic rules. */
@@ -62,6 +63,11 @@ export function createWorkerApp({ configId, store, base, internalToken = '', log
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', true);
+
+  // The server-side rewriting engine reads raw request bodies, so it is mounted
+  // ahead of the JSON parser. It is an addition beside the Ultraviolet path.
+  if (rewriteEnabled()) mountRewriteRoutes(app, { base, store, log, blocklist });
+
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/health', (req, res) => {
@@ -317,7 +323,12 @@ export async function startWorker() {
     app(req, res);
   });
 
-  attachWisp(server, { store, base, log: logEvent, blocklist });
+  const handleWisp = createWispHandler({ store, base, log: logEvent, blocklist });
+  const handleRewriteWs = createRewriteWsHandler({ base, store, log: logEvent });
+  server.on('upgrade', (req, socket, head) => {
+    if (handleRewriteWs(req, socket, head)) return;
+    if (!handleWisp(req, socket, head)) socket.destroy();
+  });
 
   await new Promise((resolve) => server.listen({ port: config.port, host: '0.0.0.0' }, resolve));
   logEvent('worker_listening', { config: configId, port: config.port, sessions: store.sessions.size });

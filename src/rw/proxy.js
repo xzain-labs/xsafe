@@ -1,0 +1,388 @@
+import http from 'node:http';
+import https from 'node:https';
+import zlib from 'node:zlib';
+
+import { CookieJar } from '../cookies.js';
+import { isBlocked } from '../blocklist.js';
+import { rewriteCss } from './css.js';
+import { rewriteHtml } from './html.js';
+import { rewriteJs } from './js.js';
+import { decodeProxyUrl, encodeWithBase, originOf, rewriteRef } from './url.js';
+
+/**
+ * The server-side half of the proxy: fetch upstream, then rewrite or stream.
+ *
+ * Nothing here runs in the browser. The page's HTML, CSS and JS are rewritten
+ * on the way out; media is streamed with the client's Range header forwarded so
+ * a video player gets its 206 and its byte ranges without the whole body being
+ * buffered here.
+ */
+
+const HOP_BY_HOP = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+  'host',
+  'content-length',
+  'cookie',
+  'cookie2',
+  'accept-encoding',
+  'referer',
+  'origin',
+  'expect',
+]);
+
+// Headers that would either break our origin or leak the site's policy onto it.
+const DROP_RESPONSE = [
+  'content-security-policy',
+  'content-security-policy-report-only',
+  'x-frame-options',
+  'cross-origin-opener-policy',
+  'cross-origin-embedder-policy',
+  'cross-origin-resource-policy',
+  'cross-origin-opener-policy-report-only',
+  'cross-origin-embedder-policy-report-only',
+  'strict-transport-security',
+  'permissions-policy',
+  'feature-policy',
+  'report-to',
+  'reporting-endpoints',
+  'nel',
+  'alt-svc',
+  'public-key-pins',
+  'public-key-pins-report-only',
+  'expect-ct',
+  'clear-site-data',
+  'set-cookie',
+  'set-cookie2',
+  'timing-allow-origin',
+  'transfer-encoding',
+  'connection',
+  'keep-alive',
+];
+
+const TEXT_HTML = /^(?:text\/html|application\/xhtml\+xml)/i;
+const TEXT_CSS = /^text\/css/i;
+const TEXT_JS = /^(?:application\/(?:x-)?javascript|text\/javascript|application\/ecmascript|application\/module)/i;
+
+const REWRITE_LIMIT = 16 * 1024 * 1024;
+const BODY_LIMIT = 64 * 1024 * 1024;
+
+const CHARSET_ALIASES = {
+  'iso-8859-1': 'windows-1252',
+  latin1: 'windows-1252',
+  'us-ascii': 'windows-1252',
+  ascii: 'windows-1252',
+};
+
+function charsetOf(contentType, buffer) {
+  const header = /charset=["']?([\w.:-]+)/i.exec(contentType || '');
+  if (header) return CHARSET_ALIASES[header[1].toLowerCase()] || header[1].toLowerCase();
+  const head = buffer.subarray(0, 2048).toString('latin1');
+  const meta = /<meta[^>]+charset=["']?([\w.:-]+)/i.exec(head);
+  if (meta) return CHARSET_ALIASES[meta[1].toLowerCase()] || meta[1].toLowerCase();
+  return 'utf-8';
+}
+
+function decodeText(buffer, charset) {
+  try {
+    return new TextDecoder(charset, { fatal: false }).decode(buffer);
+  } catch {
+    return buffer.toString('utf8');
+  }
+}
+
+function decompress(buffer, encoding) {
+  const value = String(encoding || '').toLowerCase().trim();
+  if (!value || value === 'identity') return buffer;
+  try {
+    if (value === 'gzip' || value === 'x-gzip') return zlib.gunzipSync(buffer);
+    if (value === 'deflate') {
+      try {
+        return zlib.inflateSync(buffer);
+      } catch {
+        return zlib.inflateRawSync(buffer);
+      }
+    }
+    if (value === 'br') return zlib.brotliDecompressSync(buffer);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function readAll(stream, cap) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    stream.on('data', (chunk) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > cap) {
+        done = true;
+        resolve({ tooLarge: true });
+        stream.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('end', () => {
+      if (done) return;
+      done = true;
+      resolve({ buffer: Buffer.concat(chunks) });
+    });
+    stream.on('error', (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    });
+  });
+}
+
+function rewriteLinkHeader(value, pageUrl, base) {
+  return String(value)
+    .split(/,\s*(?=<)/)
+    .map((part) =>
+      part.replace(/<([^>]+)>/, (whole, url) => {
+        const rewritten = rewriteRef(pageUrl, url, base);
+        return rewritten ? `<${rewritten}>` : whole;
+      }),
+    )
+    .join(', ');
+}
+
+function rewriteRefreshHeader(value, pageUrl, base) {
+  const match = /^(\s*[\d.]+\s*;\s*url\s*=\s*)(['"]?)([^'"]+)\2(.*)$/i.exec(String(value));
+  if (!match) return null;
+  const rewritten = rewriteRef(pageUrl, match[3], base);
+  return rewritten ? `${match[1]}${match[2]}${rewritten}${match[2]}${match[4]}` : null;
+}
+
+function upstreamRequest({ method, url, headers, body, timeoutMs = 120000 }) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const transport = parsed.protocol === 'https:' ? https : http;
+    const request = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method,
+        headers,
+        timeout: timeoutMs,
+      },
+      (response) => resolve({ response, request }),
+    );
+    request.on('timeout', () => request.destroy(new Error('upstream timeout')));
+    request.on('error', reject);
+    if (body && body.length) request.write(body);
+    request.end();
+  });
+}
+
+function sendError(res, status, title, detail = '') {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  res.writeHead(status, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(
+    `<!doctype html><meta charset="utf-8"><title>xsafe — ${title}</title>` +
+      `<body style="font:16px/1.5 system-ui;background:#0b0f14;color:#e6edf3;padding:3rem;max-width:46rem;margin:auto">` +
+      `<h1 style="font-size:1.25rem">${title}</h1>` +
+      (detail ? `<p style="color:#9aa7b4">${detail.replace(/[<>&]/g, '')}</p>` : '') +
+      `<p style="color:#6e7b8b;font-size:.9rem">xsafe server-side engine</p></body>`,
+  );
+}
+
+/**
+ * One proxied request, start to finish.
+ *
+ * `res` is the client's response. The upstream response is either rewritten in
+ * full (text documents we have to change) or piped straight through (media,
+ * images, fonts, and anything else whose bytes are already correct).
+ */
+export async function proxyRequest(req, res, { base, session, store, log = () => {}, blocklist = null, target, hostHeader = '' }) {
+  const started = Date.now();
+  // Every path we hand back carries the session, so one session's links cannot
+  // land in another session's jar.
+  const siteBase = `${base}/${session.hash}`;
+  const jar = CookieJar.from(store.get(session.hash)?.cookies || []);
+
+  if (blocklist) {
+    blocklist.reload();
+    const matched = isBlocked(new URL(target).hostname, blocklist.domains) ? new URL(target).hostname : '';
+    if (matched) {
+      store.addBlocked(session.hash, 1);
+      return sendError(res, 403, 'Blocked by the xsafe ad blocker', `${matched} is on the session blocklist.`);
+    }
+  }
+
+  const headers = {};
+  for (const [name, value] of Object.entries(req.headers)) {
+    const key = name.toLowerCase();
+    if (HOP_BY_HOP.has(key)) continue;
+    if (key.startsWith('sec-')) continue;
+    if (key.startsWith('x-xsafe')) continue;
+    if (key === 'if-none-match' || key === 'if-modified-since') {
+      headers[key] = value;
+      continue;
+    }
+    headers[key] = value;
+  }
+  headers['accept-encoding'] = 'gzip, deflate, br';
+  headers['user-agent'] = req.headers['user-agent'] || 'Mozilla/5.0 (X11; Linux x86_64) xsafe/0.1';
+  const cookieHeader = jar.header(target);
+  if (cookieHeader) headers.cookie = cookieHeader;
+  const referer = decodeProxyUrl(req.headers.referer || '');
+  if (referer) headers.referer = referer;
+  const origin = decodeProxyUrl(req.headers.origin || '');
+  if (origin) headers.origin = originOf(origin) || origin;
+
+  let body = null;
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    try {
+      const read = await readAll(req, BODY_LIMIT);
+      body = read.buffer || null;
+      if (read.tooLarge) return sendError(res, 413, 'Request body too large');
+    } catch (err) {
+      return sendError(res, 400, 'Could not read the request body', err.message);
+    }
+    if (body && body.length) headers['content-length'] = String(body.length);
+  }
+
+  let upstream;
+  try {
+    upstream = await upstreamRequest({ method: req.method, url: target, headers, body });
+  } catch (err) {
+    log('rw_upstream_error', { target, error: err.message });
+    return sendError(res, 502, 'The site did not answer', err.message);
+  }
+
+  const response = upstream.response;
+  const status = response.statusCode || 502;
+
+  if (response.headers['set-cookie']) {
+    jar.addSetCookie(response.headers['set-cookie'], target);
+    store.setCookies(session.hash, jar.toJSON());
+  }
+
+  const outHeaders = {};
+  for (const [name, value] of Object.entries(response.headers)) {
+    const key = name.toLowerCase();
+    if (DROP_RESPONSE.includes(key)) continue;
+    if (key.startsWith('access-control-')) continue;
+    outHeaders[key] = value;
+  }
+
+  if (response.headers.location) {
+    const rewritten = rewriteRef(target, response.headers.location, siteBase) || response.headers.location;
+    outHeaders.location = rewritten;
+  }
+  if (response.headers['content-location']) {
+    outHeaders['content-location'] =
+      rewriteRef(target, response.headers['content-location'], siteBase) || response.headers['content-location'];
+  }
+  if (response.headers.link) outHeaders.link = rewriteLinkHeader(response.headers.link, target, siteBase);
+  if (response.headers.refresh) {
+    const rewritten = rewriteRefreshHeader(response.headers.refresh, target, siteBase);
+    if (rewritten) outHeaders.refresh = rewritten;
+    else delete outHeaders.refresh;
+  }
+
+  const contentType = String(response.headers['content-type'] || '');
+  const isHtml = TEXT_HTML.test(contentType);
+  const isCss = TEXT_CSS.test(contentType);
+  const isJs = TEXT_JS.test(contentType);
+  const declaredLength = Number(response.headers['content-length'] || 0);
+  const tooLargeToRewrite = declaredLength > REWRITE_LIMIT;
+  const needsRewrite = (isHtml || isCss || isJs) && !tooLargeToRewrite;
+
+  if (req.method === 'HEAD' || status === 204 || status === 304) {
+    res.writeHead(status, outHeaders);
+    res.end();
+    response.resume();
+    store.touch(session.hash, { host: new URL(target).hostname });
+    return undefined;
+  }
+
+  if (isHtml && req.method === 'GET') {
+    store.addHistory(session.hash, { url: target, source: 'server' });
+  }
+  store.touch(session.hash, { host: new URL(target).hostname });
+
+  if (!needsRewrite) {
+    // Stream: media, images, fonts, JSON, everything binary. Ranges go straight
+    // through, and so does the body, chunk by chunk.
+    res.writeHead(status, outHeaders);
+    let bytes = 0;
+    response.on('data', (chunk) => {
+      bytes += chunk.length;
+    });
+    response.on('end', () => {
+      store.recordBytes(session.hash, { bytesDown: bytes });
+      log('rw_stream', { target, status, bytes, ms: Date.now() - started });
+    });
+    response.pipe(res);
+    response.on('error', () => res.destroy());
+    return undefined;
+  }
+
+  let read;
+  try {
+    read = await readAll(response, REWRITE_LIMIT);
+  } catch (err) {
+    return sendError(res, 502, 'The site stopped sending', err.message);
+  }
+  if (read.tooLarge) {
+    // A body with no declared length that blew past the cap: say so rather than
+    // hand the browser a truncated document.
+    log('rw_rewrite_overflow', { target, cap: REWRITE_LIMIT });
+    return sendError(res, 502, 'The page is too large to rewrite', `${target} exceeded ${REWRITE_LIMIT} bytes with no declared length.`);
+  }
+
+  const raw = read.buffer;
+  const decompressed = decompress(raw, response.headers['content-encoding']);
+  if (!decompressed) {
+    res.writeHead(status, outHeaders);
+    return res.end(raw);
+  }
+  const charset = charsetOf(contentType, decompressed);
+  const text = decodeText(decompressed, charset);
+
+  let output;
+  try {
+    if (isHtml) output = rewriteHtml(text, { base: siteBase, pageUrl: target });
+    else if (isCss) output = rewriteCss(text, { baseUrl: target, base: siteBase });
+    else output = rewriteJs(text, { base: siteBase, pageUrl: target });
+  } catch (err) {
+    log('rw_rewrite_error', { target, error: err.message });
+    output = text;
+  }
+
+  const buffer = Buffer.from(output, 'utf8');
+  delete outHeaders['content-encoding'];
+  outHeaders['content-type'] = isHtml ? 'text/html; charset=utf-8' : isCss ? 'text/css; charset=utf-8' : `${contentType.split(';')[0]}; charset=utf-8`;
+  outHeaders['content-length'] = String(buffer.length);
+  outHeaders['cache-control'] = outHeaders['cache-control'] || 'no-cache';
+  store.recordBytes(session.hash, { bytesDown: buffer.length });
+  log('rw_rewrite', { target, status, kind: isHtml ? 'html' : isCss ? 'css' : 'js', in: decompressed.length, out: buffer.length, ms: Date.now() - started });
+  res.writeHead(status, outHeaders);
+  res.end(buffer);
+  return undefined;
+}
+
+export { sendError, encodeWithBase };
