@@ -58,8 +58,13 @@ export XSAFE_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
 ```
 
 The dashboard token: set `XSAFE_ADMIN_TOKEN` in `.env`, or leave it empty and
-the router generates one on first start into `data/.admin-token` (mode 0600) and
-logs where it put it.
+the router generates one on first start into `data/.admin-token` (mode 0600,
+owned by the container's app user). Read it with the form that works whatever
+your host uid is:
+
+```bash
+docker compose exec router cat /data/.admin-token
+```
 
 `docker compose` starts:
 

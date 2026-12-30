@@ -63,7 +63,9 @@ docker compose up -d --build
 echo
 echo "xsafe is starting (build ${XSAFE_GIT_SHA})."
 echo "  dashboard   http://<this-host>/"
-echo "  admin token cat data/.admin-token   (generated on first start if .env has none)"
+echo "  admin token docker compose exec router cat /data/.admin-token"
+echo "              (generated on first start when .env has none; this form works"
+echo "               whatever the host user uid is)"
 echo "  configs     drop Proton .conf files into ./configs"
 echo "  logs        docker compose logs -f router provisioner"
 echo

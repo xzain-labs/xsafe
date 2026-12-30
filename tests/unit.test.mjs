@@ -251,7 +251,7 @@ test('the container entrypoint is valid sh, fixes /data and drops privileges', (
 
   assert.match(script, /exec gosu "\$APP_USER:\$APP_GROUP" "\$@"/);
   assert.match(script, /chown -R "\$APP_USER:\$APP_GROUP" "\$DATA_DIR"/);
-  assert.match(script, /chmod 700 "\$DATA_DIR"/);
+  assert.match(script, /chmod 755 "\$DATA_DIR"/);
   assert.match(script, /\.internal-token/);
   assert.match(script, /chmod 600/);
 
@@ -489,4 +489,27 @@ test('up.sh says which commit it is building, and warns about a stale or dirty c
   assert.match(script, /uncommitted changes/);
   assert.match(script, /behind its upstream/);
   assert.match(script, /git rev-list --count HEAD\.\.@\{u\}/);
+});
+
+test('the entrypoint gives the token files to the app user and keeps /data traversable', () => {
+  const script = fs.readFileSync(path.join(rootDir, 'deploy', 'entrypoint.sh'), 'utf8');
+  // Both tokens, not just the internal one: the dashboard token is created by
+  // the router, and a root-owned file there breaks the documented read path.
+  assert.match(script, /for token_file in \.internal-token \.admin-token/);
+  assert.match(script, /chown "\$APP_USER:\$APP_GROUP" "\$DATA_DIR\/\$token_file"/);
+  assert.match(script, /chmod 600 "\$DATA_DIR\/\$token_file"/);
+  // Traversable directory, private files.
+  assert.match(script, /chmod 755 "\$DATA_DIR"/);
+  assert.match(script, /chmod 700 "\$DATA_DIR\/wg"/);
+  // wg/ is created here and written by the provisioner as the app user.
+  assert.match(script, /chown "\$APP_USER:\$APP_GROUP" "\$DATA_DIR" "\$DATA_DIR\/wg"/);
+});
+
+test('the token hint uses the exec form, which does not depend on the host uid', () => {
+  const up = fs.readFileSync(path.join(rootDir, 'scripts', 'up.sh'), 'utf8');
+  assert.match(up, /docker compose exec router cat \/data\/\.admin-token/);
+  assert.doesNotMatch(up, /cat data\/\.admin-token/);
+
+  const readme = fs.readFileSync(path.join(rootDir, 'README.md'), 'utf8');
+  assert.match(readme, /docker compose exec router cat \/data\/\.admin-token/);
 });

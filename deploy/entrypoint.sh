@@ -25,13 +25,25 @@ prepare_data() {
 		chown -R "$APP_USER:$APP_GROUP" "$DATA_DIR" 2>/dev/null || \
 			echo "xsafe: could not chown $DATA_DIR to $APP_USER (continuing)" >&2
 	fi
-	chmod 700 "$DATA_DIR" 2>/dev/null || true
+	# Always cover the paths created above: a skipped chown -R (because the top
+	# directory already had the right owner) would leave a root-owned wg/ behind,
+	# and the provisioner writes WireGuard files into it as the app user.
+	chown "$APP_USER:$APP_GROUP" "$DATA_DIR" "$DATA_DIR/wg" 2>/dev/null || true
 
-	if [ ! -e "$DATA_DIR/.internal-token" ]; then
-		: > "$DATA_DIR/.internal-token" 2>/dev/null || true
-		chown "$APP_USER:$APP_GROUP" "$DATA_DIR/.internal-token" 2>/dev/null || true
-		chmod 600 "$DATA_DIR/.internal-token" 2>/dev/null || true
-	fi
+	# The data directory stays traversable so the host user can look inside; the
+	# secrets in it stay 0600 and owned by the app user. Read them with
+	# `docker compose exec router cat /data/.admin-token`, which does not depend
+	# on the host uid matching the container uid.
+	chmod 755 "$DATA_DIR" 2>/dev/null || true
+	chmod 700 "$DATA_DIR/wg" 2>/dev/null || true
+
+	for token_file in .internal-token .admin-token; do
+		if [ ! -e "$DATA_DIR/$token_file" ]; then
+			: > "$DATA_DIR/$token_file" 2>/dev/null || true
+		fi
+		chown "$APP_USER:$APP_GROUP" "$DATA_DIR/$token_file" 2>/dev/null || true
+		chmod 600 "$DATA_DIR/$token_file" 2>/dev/null || true
+	done
 }
 
 # gosu replaces supplementary groups with the target user's, so a GID passed in
