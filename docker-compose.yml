@@ -67,6 +67,10 @@ services:
       XSAFE_NETWORK: xsafe
       XSAFE_IMAGE: xsafe-app
       XSAFE_EGRESS_IMAGE: ${XSAFE_EGRESS_IMAGE:-lscr.io/linuxserver/wireguard:latest}
+      # group_add is interpolated on the host and never reaches the container,
+      # so the value has to be passed explicitly as well. The entrypoint turns
+      # it into a real group membership before dropping privileges.
+      XSAFE_DOCKER_GID: ${XSAFE_DOCKER_GID:?XSAFE_DOCKER_GID is not set — run ./scripts/up.sh instead of docker compose directly}
       XSAFE_WORKER_PORT: "8081"
       XSAFE_POLL_SECONDS: "5"
     volumes:

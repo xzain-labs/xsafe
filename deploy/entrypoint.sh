@@ -14,6 +14,7 @@ set -e
 APP_USER="${XSAFE_RUN_AS:-node}"
 APP_GROUP="${XSAFE_RUN_GROUP:-node}"
 DATA_DIR="${XSAFE_DATA_DIR:-/data}"
+DOCKER_SOCKET="${XSAFE_DOCKER_SOCKET:-/var/run/docker.sock}"
 
 # Best effort: a permission problem here is reported, never fatal. Only a
 # genuinely unwritable /data stops startup, and it says why.
@@ -48,6 +49,15 @@ prepare_data() {
 
 # gosu replaces supplementary groups with the target user's, so a GID passed in
 # with group_add would be dropped. Make it a real group membership instead.
+# A provisioner with a socket but no gid is the failure that took three rounds
+# to find, so it must never be silent. Checked for every uid, before the branch
+# below, because the warning is just as true when the process is unprivileged.
+check_docker_gid() {
+	if [ -z "${XSAFE_DOCKER_GID:-}" ] && [ "${XSAFE_ROLE:-}" = "provisioner" ] && [ -S "$DOCKER_SOCKET" ]; then
+		echo "xsafe: XSAFE_DOCKER_GID is not set inside this container, so the provisioner cannot join the group of $DOCKER_SOCKET. Run ./scripts/up.sh (it exports the gid) or set XSAFE_DOCKER_GID to that socket's group id." >&2
+	fi
+}
+
 join_docker_group() {
 	[ -n "${XSAFE_DOCKER_GID:-}" ] || return 0
 	if ! getent group "$XSAFE_DOCKER_GID" >/dev/null 2>&1; then
@@ -57,6 +67,8 @@ join_docker_group() {
 	[ -n "$GROUP_NAME" ] || return 0
 	usermod -aG "$GROUP_NAME" "$APP_USER" 2>/dev/null || true
 }
+
+check_docker_gid
 
 if [ "$(id -u)" = "0" ]; then
 	prepare_data

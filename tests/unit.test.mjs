@@ -535,3 +535,40 @@ test('the router logs which admin token source is in force', () => {
   assert.match(source, /admin_token_source/);
   assert.match(source, /source: admin\.source/);
 });
+
+test('a provisioner with a socket and no gid says so instead of continuing quietly', async () => {
+  const net = await import('node:net');
+  const { spawnSync } = await import('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-sock-'));
+  const sockPath = path.join(dir, 'docker.sock');
+  const server = net.createServer();
+  await new Promise((resolve) => server.listen(sockPath, resolve));
+  try {
+    const scriptPath = path.join(rootDir, 'deploy', 'entrypoint.sh');
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-sock-data-'));
+    const result = spawnSync('sh', [scriptPath, 'echo', 'started'], {
+      env: {
+        ...process.env,
+        XSAFE_ROLE: 'provisioner',
+        XSAFE_DOCKER_GID: '',
+        XSAFE_DOCKER_SOCKET: sockPath,
+        XSAFE_DATA_DIR: dataDir,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, 'it warns and continues, it does not exit');
+    assert.match(result.stderr, /XSAFE_DOCKER_GID is not set inside this container/);
+    assert.equal(result.stdout.trim(), 'started');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('compose passes the docker gid into the provisioner environment, not just group_add', () => {
+  const compose = fs.readFileSync(path.join(rootDir, 'docker-compose.yml'), 'utf8');
+  const provisionerBlock = compose.slice(compose.indexOf('\n  provisioner:'), compose.indexOf('\nnetworks:'));
+  assert.match(provisionerBlock, /group_add:/);
+  // The assertion that would have caught the real bug: host-side interpolation
+  // does not put the variable in the container's environment.
+  assert.match(provisionerBlock, /environment:[\s\S]*XSAFE_DOCKER_GID:/);
+});
