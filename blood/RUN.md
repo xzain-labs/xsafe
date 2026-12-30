@@ -4,10 +4,14 @@ A single Blood binary that proxies a website through its own Wisp server, with t
 Ultraviolet browser client served from the `engine/` directory next to it.
 No Node, no npm, no JavaScript at runtime.
 
+The binary is not in the repository: the one built so far is x86-64 and the target
+machine is arm64, so it cannot run there. Build it from `src/` on the machine that
+will run it; see `BUILD.md`.
+
 ## Run it
 
 ```sh
-cd xsafe-blood
+cd blood
 ./xsafe-blood
 ```
 
