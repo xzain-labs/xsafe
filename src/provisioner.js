@@ -55,6 +55,30 @@ async function removeContainer(docker, name) {
   }
 }
 
+/**
+ * The id of the image a container would be created from right now. A rebuilt
+ * tag keeps its name and changes this id, which is the only way to notice that
+ * a running container is older than the code.
+ */
+async function imageIdOf(docker, image) {
+  try {
+    const info = await docker.getImage(image).inspect();
+    return info?.Id || '';
+  } catch (err) {
+    if (err.statusCode === 404) return '';
+    throw err;
+  }
+}
+
+/** Docker reports ids with a sha256: prefix in some places and without in others. */
+function sameImage(a, b) {
+  const norm = (value) => String(value || '').replace(/^sha256:/, '');
+  const left = norm(a);
+  const right = norm(b);
+  if (!left || !right) return true; // unknown on either side: never churn on a guess
+  return left === right || left.startsWith(right) || right.startsWith(left);
+}
+
 async function imagePresent(docker, image) {
   try {
     await docker.getImage(image).inspect();
@@ -169,22 +193,29 @@ async function hostPaths(docker) {
   return found;
 }
 
-async function ensureEgress(docker, { id, hostConfigFile, network, confSha }) {
+async function ensureEgress(docker, { id, hostConfigFile, network, confSha, imageId = '' }) {
   const name = `xsafe-egress-${id}`;
   const existing = await findContainer(docker, name);
   if (existing) {
-    if (existing.Labels?.['xsafe.conf-sha'] === confSha) {
+    const imageChanged = !sameImage(existing.ImageID, imageId);
+    if (!imageChanged && existing.Labels?.['xsafe.conf-sha'] === confSha) {
       await ensureRunning(docker, name);
-      return { name, created: false };
+      return { name, created: false, reason: '' };
     }
-    log('egress_reconfigured', { name, reason: 'config file changed' });
+    const reason = imageChanged ? 'image' : 'config';
+    log(imageChanged ? 'egress_recreated' : 'egress_reconfigured', {
+      name,
+      reason,
+      was: existing.ImageID || '',
+      now: imageId || '',
+    });
     await removeContainer(docker, name);
   }
 
   const container = await docker.createContainer({
     name,
     Image: EGRESS_IMAGE,
-    Labels: labels({ 'xsafe.role': 'egress', 'xsafe.config': id, 'xsafe.conf-sha': confSha }),
+    Labels: labels({ 'xsafe.role': 'egress', 'xsafe.config': id, 'xsafe.conf-sha': confSha, 'xsafe.image-id': imageId || '' }),
     Env: ['PUID=1000', 'PGID=1000', 'TZ=Etc/UTC'],
     HostConfig: {
       Binds: [`${hostConfigFile}:/config/wg_confs/wg0.conf:ro`],
@@ -195,25 +226,41 @@ async function ensureEgress(docker, { id, hostConfigFile, network, confSha }) {
     },
   });
   await container.start();
-  log('egress_created', { name, config: id });
-  return { name, created: true };
+  log('egress_created', { name, config: id, imageId: imageId || undefined });
+  return { name, created: true, reason: '' };
 }
 
-async function ensureWorker(docker, { id, egressName, hostData, token, egressSha, image = WORKER_IMAGE, dnsServers = [] }) {
+async function ensureWorker(
+  docker,
+  { id, egressName, hostData, token, egressSha, image = WORKER_IMAGE, dnsServers = [], imageId = '', egressRecreated = false },
+) {
   const name = `xsafe-worker-${id}`;
   const existing = await findContainer(docker, name);
   if (existing) {
-    if (existing.Labels?.['xsafe.egress-sha'] === egressSha) {
+    const imageChanged = !sameImage(existing.ImageID, imageId);
+    if (!imageChanged && !egressRecreated && existing.Labels?.['xsafe.egress-sha'] === egressSha) {
       await ensureRunning(docker, name);
       return name;
     }
+    const reason = imageChanged ? 'image' : egressRecreated ? 'egress' : 'config';
+    log(imageChanged || egressRecreated ? 'worker_recreated' : 'worker_reconfigured', {
+      name,
+      reason,
+      was: existing.ImageID || '',
+      now: imageId || '',
+    });
     await removeContainer(docker, name);
   }
 
   const container = await docker.createContainer({
     name,
     Image: image,
-    Labels: labels({ 'xsafe.role': 'worker', 'xsafe.config': id, 'xsafe.egress-sha': egressSha }),
+    Labels: labels({
+      'xsafe.role': 'worker',
+      'xsafe.config': id,
+      'xsafe.egress-sha': egressSha,
+      'xsafe.image-id': imageId || '',
+    }),
     Env: [
       'XSAFE_ROLE=worker',
       `XSAFE_CONFIG=${id}`,
@@ -230,7 +277,7 @@ async function ensureWorker(docker, { id, egressName, hostData, token, egressSha
     },
   });
   await container.start();
-  log('worker_created', { name, config: id });
+  log('worker_created', { name, config: id, imageId: imageId || undefined });
   return name;
 }
 
@@ -403,6 +450,11 @@ async function reconcile(docker, ctx) {
     return;
   }
 
+  // A rebuilt tag keeps its name and changes its id: the only reliable signal
+  // that a running container predates the code. Resolved once per pass.
+  const workerImageId = await imageIdOf(docker, ctx.workerImage).catch(() => '');
+  const egressImageId = await imageIdOf(docker, ctx.egressImage).catch(() => '');
+
   const keep = new Set();
   for (const file of files) {
     const id = slugify(file);
@@ -453,6 +505,7 @@ async function reconcile(docker, ctx) {
         hostConfigFile: `${ctx.hostData}/wg/${id}.conf`,
         network: ctx.network,
         confSha,
+        imageId: egressImageId,
       });
       const dnsServers = ctx.normalised.get(id).dnsServers;
       await ensureWorker(docker, {
@@ -463,6 +516,10 @@ async function reconcile(docker, ctx) {
         egressSha: confSha,
         image: ctx.workerImage,
         dnsServers,
+        imageId: workerImageId,
+        // The worker shares the egress container's namespace, so a recreated
+        // egress leaves it attached to nothing.
+        egressRecreated: egress.created,
       });
       await verifyEgress({ id, token: ctx.token, confSha, changes, summary });
       ctx.gate.recordSuccess(id);
@@ -544,4 +601,4 @@ if (process.argv[1] && process.argv[1].endsWith('provisioner.js')) {
   });
 }
 
-export { reconcile, ensureEgress, ensureWorker, sha256File };
+export { reconcile, ensureEgress, ensureWorker, sha256File, sameImage, imageIdOf };

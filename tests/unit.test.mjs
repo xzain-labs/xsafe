@@ -37,6 +37,7 @@ import { backoffMs, RetryGate } from '../src/backoff.js';
 import { chooseDnsServers, parseDnsFromConf, renderResolvConf, hasDockerResolver, readResolvServers } from '../src/dns.js';
 import { parseBlocklist, buildMatchers, isBlocked, Blocklist, STARTER_BLOCKLIST } from '../src/blocklist.js';
 import { destinationRules } from '../src/wisp.js';
+import { ensureWorker, ensureEgress, sameImage } from '../src/provisioner.js';
 import { normaliseConfig, summariseConfig, isFullTunnel, describeChanges } from '../src/wireguard.js';
 
 const PROTON_CONF = `[Interface]
@@ -765,4 +766,105 @@ test('the rules handed to Wisp refuse a listed host and keep a normal one reacha
   assert.equal(blocked('stats.g.doubleclick.net'), true);
   assert.equal(blocked('example.com'), false);
   assert.equal(blocked('doubleclick.net.example.com'), false);
+});
+
+/** A docker stub that records what the provisioner asks it to do. */
+function fakeDocker(containers = []) {
+  const calls = { created: [], removed: [], started: [] };
+  const state = containers.map((entry) => ({ ...entry }));
+  const find = (name) => state.find((entry) => entry.Names.includes(`/${name}`));
+  return {
+    calls,
+    listContainers: async () => state.map((entry) => ({ ...entry })),
+    getContainer: (name) => ({
+      inspect: async () => {
+        const entry = find(name);
+        if (!entry) throw Object.assign(new Error('no such container'), { statusCode: 404 });
+        return { State: { Running: entry.Running !== false } };
+      },
+      start: async () => {
+        calls.started.push(name);
+        const entry = find(name);
+        if (entry) entry.Running = true;
+      },
+      stop: async () => {},
+      remove: async () => {
+        calls.removed.push(name);
+        const index = state.findIndex((entry) => entry.Names.includes(`/${name}`));
+        if (index >= 0) state.splice(index, 1);
+      },
+    }),
+    createContainer: async (spec) => {
+      calls.created.push(spec);
+      state.push({ Names: [`/${spec.name}`], Labels: spec.Labels, ImageID: spec.Image || 'created', Running: true });
+      return { start: async () => {} };
+    },
+  };
+}
+
+const workerSpec = {
+  id: 'us-21',
+  egressName: 'xsafe-egress-us-21',
+  hostData: '/host/data',
+  token: 'token',
+  egressSha: 'conf-1',
+  dnsServers: ['1.1.1.1'],
+};
+
+test('a worker built from an older image is recreated even when its config did not change', async () => {
+  const docker = fakeDocker([
+    {
+      Names: ['/xsafe-worker-us-21'],
+      Labels: { 'xsafe.egress-sha': 'conf-1' },
+      ImageID: 'sha256:oldimage',
+    },
+  ]);
+  await ensureWorker(docker, { ...workerSpec, imageId: 'sha256:newimage' });
+  assert.deepEqual(docker.calls.removed, ['xsafe-worker-us-21'], 'the stale worker is removed');
+  assert.equal(docker.calls.created.length, 1, 'and replaced');
+  assert.equal(docker.calls.created[0].Labels['xsafe.image-id'], 'sha256:newimage');
+});
+
+test('a worker on the current image is left alone', async () => {
+  const docker = fakeDocker([
+    { Names: ['/xsafe-worker-us-21'], Labels: { 'xsafe.egress-sha': 'conf-1' }, ImageID: 'sha256:newimage' },
+  ]);
+  await ensureWorker(docker, { ...workerSpec, imageId: 'sha256:newimage' });
+  assert.deepEqual(docker.calls.removed, []);
+  assert.equal(docker.calls.created.length, 0);
+});
+
+test('a recreated egress container takes its worker with it', async () => {
+  const docker = fakeDocker([
+    { Names: ['/xsafe-worker-us-21'], Labels: { 'xsafe.egress-sha': 'conf-1' }, ImageID: 'sha256:newimage' },
+  ]);
+  await ensureWorker(docker, { ...workerSpec, imageId: 'sha256:newimage', egressRecreated: true });
+  assert.deepEqual(docker.calls.removed, ['xsafe-worker-us-21']);
+  assert.equal(docker.calls.created.length, 1);
+});
+
+test('an egress container from an older image is recreated', async () => {
+  const docker = fakeDocker([
+    {
+      Names: ['/xsafe-egress-us-21'],
+      Labels: { 'xsafe.conf-sha': 'conf-1' },
+      ImageID: 'sha256:oldegress',
+    },
+  ]);
+  const result = await ensureEgress(docker, {
+    id: 'us-21',
+    hostConfigFile: '/host/data/wg/us-21.conf',
+    network: 'xsafe',
+    confSha: 'conf-1',
+    imageId: 'sha256:newegress',
+  });
+  assert.equal(result.created, true);
+  assert.deepEqual(docker.calls.removed, ['xsafe-egress-us-21']);
+});
+
+test('an unknown image id never causes churn, and sha256 prefixes compare equal', () => {
+  assert.equal(sameImage('sha256:abc', 'abc'), true);
+  assert.equal(sameImage('sha256:abc', 'sha256:abd'), false);
+  assert.equal(sameImage('', 'sha256:abc'), true);
+  assert.equal(sameImage('sha256:abc', ''), true);
 });
