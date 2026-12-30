@@ -1,0 +1,7 @@
+# Automatic HTTPS when XSAFE_DOMAIN is set; plain HTTP on :80 when it is empty.
+{$XSAFE_DOMAIN::80} {
+	encode zstd gzip
+	reverse_proxy router:8080 {
+		flush_interval -1
+	}
+}

@@ -1,0 +1,33 @@
+{
+  "name": "xsafe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Self-hosted web proxy with per-config WireGuard egress, persistent sessions and a dashboard",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node scripts/dev.mjs",
+    "test": "node --test tests/unit.test.mjs tests/integration.test.mjs",
+    "test:e2e": "node tests/e2e.mjs",
+    "test:all": "npm test && npm run test:e2e"
+  },
+  "dependencies": {
+    "@mercuryworkshop/bare-mux": "2.1.8",
+    "@mercuryworkshop/epoxy-transport": "2.1.28",
+    "@titaniumnetwork-dev/ultraviolet": "3.2.10",
+    "dockerode": "4.0.4",
+    "express": "4.21.2",
+    "http-proxy": "1.18.1",
+    "wisp-server-node": "1.1.8",
+    "ws": "8.18.0"
+  },
+  "devDependencies": {
+    "puppeteer-core": "23.11.1"
+  },
+  "overrides": {
+    "@mercuryworkshop/epoxy-tls": ">=2.1.20-1"
+  }
+}

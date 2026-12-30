@@ -1,0 +1,204 @@
+# xsafe specification
+
+Status: draft for review. Scope of this document: what xsafe is, how it is built, what is guaranteed, what is explicitly not, and in what order the remaining work lands.
+
+Version 0.1 — 30 December 2026.
+
+---
+
+## 1. Problem
+
+A normal proxy hands out one egress IP for everyone. A user who needs several separate identities (work, personal, a client, a country-specific test) ends up either with several proxies or with shared state that leaks between identities: one cookie jar, one history, one fingerprint.
+
+Commercial services in this space (CroxyProxy is the reference the project was scoped against) solve it with a browser-side rewriting proxy: a service worker rewrites HTML, CSS, JS and headers inside the browser, and a WebSocket transport (Wisp) carries the requests out through the operator's server. Sessions are addressable by URL.
+
+xsafe takes that engine and adds the part those services keep closed: **one egress per route, chosen by config**, plus **session state that belongs to the session, not to the browser**.
+
+## 2. Goals
+
+1. `/<config>/<session>/<target>` addresses a proxied page: the config decides the egress, the session decides the state.
+2. Session state survives: closing the browser and reopening the same URL later restores the same cookies and site storage.
+3. Every session is observable: requests, bytes, hosts, timing, last seen.
+4. One command brings the stack up; one config file per egress; no secrets in git.
+5. The dashboard covers analysis, editing, monitoring and quality checks — enough to run the thing without a shell.
+
+## 3. Non-goals
+
+- Beating fingerprinting-protected sites. A browser-side proxy has a different JS runtime, canvas, WebRTC and TLS stack than the destination expects. Sites that hard-check these will break, as they break every product in this class.
+- Anonymity guarantees. xsafe hides the host's IP from the destination; it does not hide the destination from the host, and it does not defend the operator against legal process.
+- Being an open proxy. Only whitelisted configs are served, and only to people holding a session hash.
+
+## 4. Architecture
+
+### 4.1 Components
+
+```
+                    ┌──────────────────────────────────────────────┐
+   browser          │ edge (nginx)                                 │
+   ────────────────►│  TLS, /<config>/… → app, / → app             │
+                    └───────────────┬──────────────────────────────┘
+                                    │ http
+                    ┌───────────────▼──────────────────────────────┐
+                    │ app (node)                                   │
+                    │  express: launcher, UV assets, dashboard API │
+                    │  wisp:   WebSocket transport, byte accounting│
+                    │  store:  sessions, stats, history (JSON)     │
+                    └───────────────┬──────────────────────────────┘
+                                    │ shares network namespace
+                    ┌───────────────▼──────────────────────────────┐
+                    │ egress-<config> (WireGuard)                  │
+                    │  wg0 = the config's tunnel, kill switch on   │
+                    └───────────────┬──────────────────────────────┘
+                                    │
+                                 internet
+```
+
+### 4.2 Why the app lives inside the egress namespace
+
+WireGuard is a routing decision, not an API call. Making the egress per-request inside one process needs policy routing per destination, which is fragile and leaks on DNS. Instead each config gets its own WireGuard container, and the app instance for that config runs with `network_mode: "service:egress-<config>"`. Every socket the app opens — including the Wisp upstream connections — leaves through that tunnel. There is no code path that can accidentally bypass it, because there is no other route in that namespace.
+
+Cost: one app process per config. At MVP scale that is one pair of containers per config; §8.4 covers collapsing it to a single app process with per-config namespaces.
+
+### 4.3 Rewriting engine
+
+Ultraviolet (v3) does the rewriting. It is a service worker: it intercepts fetches under its scope, decodes the target URL, and rewrites HTML (parse5), CSS, JS (meriyah + astring), and response headers (CSP, COEP/COOP, frame options). The client bundle patches `fetch`, `XMLHttpRequest`, `WebSocket`, `history` and the like inside proxied pages so site scripts keep working.
+
+The transport is Wisp over WebSocket, driven by `@mercuryworkshop/bare-mux` with the Epoxy transport. Wisp carries raw TCP; TLS to the destination is terminated in the browser's WASM, so the app never holds destination plaintext.
+
+### 4.4 Per-session Ultraviolet scope
+
+Ultraviolet's config declares a `prefix`, and its service worker only handles URLs under that prefix. Two sessions in the same browser need two prefixes, so the app serves the Ultraviolet bundle per session:
+
+- `/<config>/<session>/uv/sw.js` — the stock worker (`dist/sw.js`), whose relative `importScripts('uv.bundle.js')` / `importScripts('uv.config.js')` resolve inside the session directory.
+- `/<config>/<session>/uv/uv.config.js` — generated per request, with `prefix: "/<config>/<session>/service/"`.
+- `/<config>/<session>/uv/*` — everything else from the package.
+
+The launcher registers the worker with `scope: "/<config>/<session>/"`, sets the bare-mux transport to `wss://<host>/<config>/<session>/wisp/`, and navigates to `<prefix><encode(target)>`. Because the worker is registered per scope, a second session is a second worker: independent cookie jar, independent caches, no cross-talk.
+
+### 4.5 URL scheme
+
+| Path | Serves |
+| --- | --- |
+| `/<config>/<session>/<target…>` | launcher (HTML) for that session, target optional |
+| `/<config>/<session>/service/<encoded>` | handled by the session's service worker |
+| `/<config>/<session>/uv/*`, `epoxy/*`, `baremux/*` | proxy engine assets |
+| `/<config>/<session>/wisp/` | Wisp WebSocket upgrade |
+| `/api/*` | dashboard API |
+| `/` | dashboard |
+
+Canonicalisation: `/us/duckduckgo.com` (config alias, no session) creates a session, picks the config, and redirects to `/us-21/<hash>/duckduckgo.com`. The hash is 128 random bits, base32, lowercase, 26 chars, checked against `^[a-z0-9]{8,64}$` on every route.
+
+## 5. Sessions
+
+### 5.1 Record
+
+```json
+{
+  "hash": "k3f9c2m8p1q7r4t6v8x2z5",
+  "config": "us-21",
+  "label": "work",
+  "createdAt": "2026-12-30T13:14:00.000Z",
+  "lastSeenAt": "2026-12-30T13:20:11.000Z",
+  "revoked": false,
+  "stats": { "requests": 0, "connects": 12, "bytesUp": 9182, "bytesDown": 421337 },
+  "hosts": { "duckduckgo.com": 9, "cdn.example.net": 3 },
+  "history": [{ "ts": "2026-12-30T13:20:11.000Z", "host": "duckduckgo.com", "path": "/?q=instinct" }]
+}
+```
+
+Persistence is a single JSON document (`data/store.json`), written atomically (temp file + rename) and debounced to at most one write per second. That is deliberate: it keeps the MVP dependency-free and crash-safe. §8.3 replaces it with SQLite behind the same interface (`SessionStore` in `src/sessions.js`).
+
+### 5.2 Lifecycle
+
+- Created by `POST /api/sessions` or by a friendly URL without a hash.
+- Revoked by `POST /api/sessions/:hash/revoke` — the hash stops routing immediately, the record stays for audit.
+- Deleted by `DELETE /api/sessions/:hash` — record removed.
+- `lastSeenAt` updates on every proxied request and every Wisp connection.
+
+### 5.3 State ownership today
+
+| State | Where it lives now | Where it must live (target) |
+| --- | --- | --- |
+| Cookies of proxied sites | browser, inside the session's service worker jar | server, per session |
+| localStorage / IndexedDB | browser, under the proxy origin | server mirror, per session |
+| History / stats | server | server |
+| Fingerprint (UA, viewport) | browser | unchanged, documented as a known tell |
+
+This is the biggest gap between "the session URL works in any browser" and what the product promises. §8.1 and §8.2 close it.
+
+## 6. Egress and leak behaviour
+
+- The WireGuard container holds the only route out. Its kill switch (WireGuard `AllowedIPs = 0.0.0.0/0` plus the container's default route) means a dropped tunnel drops traffic rather than falling back to the host.
+- DNS resolves inside the tunnel, so the destination resolver is the VPN's, not the host ISP's. The quality check is a DNS-leak test run inside a session: `dnsleaktest.com` must show the config's resolver and IP.
+- `POST /api/egress/check` fetches an IP echo service from inside the app process, i.e. through the tunnel, and returns the observed IP, country and ASN. The dashboard shows it as a pass/fail against the config's expected values from `configs.json`.
+
+## 7. Security model
+
+- **Session hash = bearer token.** Possession is authority. The hash is not guessable (128 bits) and is not derived from anything. Logs show the first 6 characters only.
+- **Admin token.** `XSAFE_ADMIN_TOKEN` gates every `/api` route with `Authorization: Bearer`. Empty token = dev mode, and the server refuses to start with an empty token when `NODE_ENV=production`.
+- **No open relay.** Only configs in the registry are routable; unknown config → 404. The Wisp endpoint requires a valid, non-revoked session.
+- **Upstream surface.** Wisp is raw TCP: a session can reach any host:port the tunnel allows. Mitigations: per-session connection caps (MVP: 64 concurrent, 30/s new), destination port allowlist in §8.5, and the egress container's own firewall. This is a real risk of the architecture and is tracked as a blocker for public exposure.
+- **Content is not logged.** Hosts, counts, byte totals, timings only. No URLs with query strings by default (`XSAFE_LOG_QUERY=1` to include them).
+- **Headers.** COOP `same-origin` and COEP `require-corp` are set on all responses, which the service worker and the WASM transport need.
+- **Secrets.** `secrets/` is gitignored except for a README. WireGuard configs are mounted read-only into the egress container and never read by the app.
+
+Threat model, briefly: the operator is trusted; the host network is not trusted with destination traffic; a session holder is untrusted beyond their own session; another session's state must never be readable, which is why the service worker scope, and later the server jar, are keyed by hash.
+
+## 8. Roadmap
+
+Ordered by what unblocks the product claim.
+
+### 8.1 Server-side cookie jar (next)
+
+Ultraviolet's service worker accepts a config hook: `uv.sw.js` calls `this.config.construct(core, "service")` when the config defines `construct`. The cookie store is reached as `core.cookie.db()`, which is async, so a server-backed implementation is a drop-in:
+
+1. `config.construct = (core, where) => { core.cookie = new RemoteCookieJar(sessionHash); }`.
+2. `RemoteCookieJar` implements `db()`, `get()`, `set()`, `delete()`, `serialize()` against `GET/PUT /api/sessions/:hash/cookies`.
+3. Server side: a per-session jar keyed by (domain, path, name), with the usual RFC 6265 matching rules; `Set-Cookie` parsing stays in the worker, the server stores the parsed result.
+
+Result: the same session hash in a different browser is already logged in, because the cookies never lived in the browser. The MVP's per-scope jar is the fallback when the API is unreachable.
+
+### 8.2 Server-side localStorage mirror
+
+`localStorage` is synchronous, so it cannot call the network on access. Design:
+
+1. On every proxied document, the worker injects a shim before site scripts run that replaces `window.localStorage` and `window.sessionStorage` with a `Proxy` over an in-memory map.
+2. The map is hydrated from `GET /api/sessions/:hash/storage?origin=<target origin>` before first paint, and every write is posted to `PUT` in the background (last-write-wins, 250 ms debounce).
+3. Namespacing is per target origin, so proxied sites stop sharing one storage bucket — a bug the stock setup has today.
+4. IndexedDB gets the same treatment later, through the worker's `idb` usage.
+
+Known window: a write followed by an immediate browser kill can lose the last change. Accepted; documented in the UI.
+
+### 8.3 Store backend
+
+Replace the JSON document with SQLite (`node:sqlite`) behind the existing `SessionStore` interface: sessions, session_hosts, session_history, session_cookies, session_storage tables. Enables retention policies and cheap queries at scale.
+
+### 8.4 Multi-config without multi-app
+
+One app process, one WireGuard container per config, and the app opens its upstream sockets inside the right namespace via `setns` on a per-request basis, or through a small per-config egress sidecar that speaks a local socket protocol. Until then: one app per config, compose file generated per config.
+
+### 8.5 Abuse controls
+
+Port allowlist for Wisp (80/443 plus an opt-in list), per-session bandwidth quota, per-config concurrency ceiling, and a destination blocklist that can be updated without a restart.
+
+### 8.6 Dashboard depth
+
+Per-session timeline, per-host latency, error rates by status class, session comparison, config health history, and a leak-test runner that records results per config over time.
+
+## 9. Quality gates
+
+- `npm test` — unit and integration tests, no network required.
+- `npm run test:e2e` — real Chrome: registers the worker, proxies a page, asserts rendered text, asserts stats moved, asserts a second browser with the same hash reaches the same session.
+- Manual gate before any release: egress IP check and DNS leak test on the target config, plus one JS-heavy site (search engine) and one plain site.
+- Every change lands as a branch plus a pull request. `main` stays deployable.
+
+## 10. Risks
+
+| Risk | Impact | Mitigation |
+| --- | --- | --- |
+| Fingerprinting sites reject the proxy | product looks broken on some sites | document the class-wide ceiling, test list in §9, per-site notes in the dashboard |
+| Wisp is raw TCP | abuse, SSRF-ish reach | §8.5 before public exposure |
+| Cookie/storage gap until §8.1–8.2 | session not portable across browsers | stated plainly in the UI until closed |
+| One app per config | memory cost | §8.4 |
+| `epoxy-transport` 2.1.28 bundles `epoxy-tls` 2.1.18-1, which trusts the compromised eMudhra intermediate CAs (Oct 2026) | traffic to a mis-issued certificate would be accepted | pinned with an npm override to `epoxy-tls >= 2.1.20-1`; upgrade path is `epoxy-transport >= 3.0.2` and is tracked here |
+| Upstream packages are young (`wisp-server-node` is deprecated in favour of `@mercuryworkshop/wisp-js`) | breakage on upgrade | pin versions, single adapter module `src/wisp.js`, migration tracked here |

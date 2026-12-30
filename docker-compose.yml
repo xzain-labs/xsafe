@@ -1,0 +1,75 @@
+# xsafe — three services, nothing to configure per config file.
+#
+#   cp .env.example .env          # domain + admin password
+#   drop Proton *.conf files into ./configs
+#   docker compose up -d --build
+#
+# The provisioner watches ./configs and creates, for every file, one WireGuard
+# egress container plus one worker container that shares its network namespace.
+
+x-app: &app
+  image: xsafe-app
+  build: .
+  restart: unless-stopped
+  volumes:
+    - ./configs:/configs:ro
+    - ./data:/data
+
+services:
+  edge:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "${XSAFE_HTTP_PORT:-80}:80"
+      - "${XSAFE_HTTPS_PORT:-443}:443"
+    environment:
+      XSAFE_DOMAIN: ${XSAFE_DOMAIN:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - router
+    networks:
+      - xsafe
+
+  router:
+    <<: *app
+    environment:
+      XSAFE_ROLE: router
+      PORT: "8080"
+      XSAFE_ADMIN_TOKEN: ${XSAFE_ADMIN_TOKEN:-}
+      XSAFE_DEFAULT_CONFIG: ${XSAFE_DEFAULT_CONFIG:-}
+      XSAFE_CONFIGS_DIR: /configs
+      XSAFE_DATA_DIR: /data
+    networks:
+      - xsafe
+
+  provisioner:
+    <<: *app
+    command: ["node", "src/provisioner.js"]
+    environment:
+      XSAFE_ROLE: provisioner
+      XSAFE_CONFIGS_DIR: /configs
+      XSAFE_DATA_DIR: /data
+      XSAFE_NETWORK: xsafe
+      XSAFE_IMAGE: xsafe-app
+      XSAFE_EGRESS_IMAGE: ${XSAFE_EGRESS_IMAGE:-lscr.io/linuxserver/wireguard:latest}
+      XSAFE_WORKER_PORT: "8081"
+      XSAFE_POLL_SECONDS: "5"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./configs:/configs:ro
+      - ./data:/data
+    depends_on:
+      - router
+    networks:
+      - xsafe
+
+networks:
+  xsafe:
+    name: xsafe
+
+volumes:
+  caddy_data:
+  caddy_config:

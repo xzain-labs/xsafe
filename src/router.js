@@ -1,0 +1,304 @@
+import express from 'express';
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import httpProxy from 'http-proxy';
+import { fileURLToPath } from 'node:url';
+
+import { config, workerUrl } from './env.js';
+import { readInternalToken } from './store.js';
+import { isConfigId, slugify, safeEqual, normaliseTarget } from './util.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const publicDir = path.resolve(here, '..', 'public');
+
+function log(event, data = {}) {
+  console.log(JSON.stringify({ ts: new Date().toISOString(), role: 'router', event, ...data }));
+}
+
+/** Configs are whatever is in the configs directory: drop a .conf, it appears. */
+export function listConfigs(configsDir = config.configsDir) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(configsDir);
+  } catch {
+    return [];
+  }
+  const configs = [];
+  for (const entry of entries) {
+    if (!entry.toLowerCase().endsWith('.conf')) continue;
+    const id = slugify(entry);
+    if (!isConfigId(id)) continue;
+    let meta = {};
+    const metaFile = path.join(configsDir, entry.replace(/\.conf$/i, '.json'));
+    try {
+      meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    } catch {
+      meta = {};
+    }
+    configs.push({
+      id,
+      file: entry,
+      label: typeof meta.label === 'string' ? meta.label : id,
+      expectIp: typeof meta.expectIp === 'string' ? meta.expectIp : '',
+      expectCountry: typeof meta.expectCountry === 'string' ? meta.expectCountry : '',
+    });
+  }
+  return configs.sort((a, b) => a.id.localeCompare(b.id));
+}
+
+async function callWorker(configId, pathname, { method = 'GET', body, token, timeoutMs = 2500 } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${workerUrl(configId)}${pathname}`, {
+      method,
+      signal: controller.signal,
+      headers: {
+        'x-xsafe-internal': token,
+        ...(body ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const text = await response.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    return { ok: response.ok, status: response.status, json };
+  } catch (err) {
+    return { ok: false, status: 0, error: err.name === 'AbortError' ? 'timeout' : err.message };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function startRouter() {
+  const internalToken = config.internalToken || readInternalToken(config.internalTokenFile);
+  const proxy = httpProxy.createProxyServer({ ws: true, xfwd: true, proxyTimeout: 120000, timeout: 120000 });
+
+  proxy.on('error', (err, req, res) => {
+    log('proxy_error', { path: req?.url, error: err.message });
+    if (res && typeof res.writeHead === 'function' && !res.headersSent) {
+      res.writeHead(503, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(
+        `<!doctype html><meta charset="utf-8"><title>xsafe — egress not ready</title>
+         <body style="font:16px/1.5 system-ui;background:#0b0f14;color:#e6edf3;padding:3rem;max-width:44rem;margin:auto">
+         <h1 style="font-size:1.3rem">The egress for this config is not answering.</h1>
+         <p style="color:#9aa7b4">Its container is probably still starting, or the WireGuard tunnel is down.
+         Check <a style="color:#58a6ff" href="/">the dashboard</a>.</p></body>`,
+      );
+    } else if (res && typeof res.end === 'function') {
+      res.end();
+    }
+  });
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', true);
+
+  app.get('/health', (req, res) => {
+    res.json({ ok: true, role: 'router', version: config.version, configs: listConfigs().map((c) => c.id) });
+  });
+
+  // ---- admin API ---------------------------------------------------------
+
+  const requireAdmin = (req, res, next) => {
+    if (!config.adminToken) {
+      if (config.production) return res.status(503).json({ error: 'XSAFE_ADMIN_TOKEN is not set' });
+      return next();
+    }
+    const header = req.get('authorization') || '';
+    const provided = header.startsWith('Bearer ') ? header.slice(7) : '';
+    if (!safeEqual(provided, config.adminToken)) return res.status(401).json({ error: 'unauthorized' });
+    next();
+  };
+
+  // JSON parsing is scoped to the API: proxied requests must reach the worker
+  // with their body untouched.
+  app.use('/api', express.json({ limit: '64kb' }), requireAdmin);
+
+  app.get('/api/overview', async (req, res) => {
+    const configs = listConfigs();
+    const sessions = [];
+    const health = [];
+
+    await Promise.all(
+      configs.map(async (cfg) => {
+        const [summary, egress] = await Promise.all([
+          callWorker(cfg.id, '/internal/sessions', { token: internalToken }),
+          callWorker(cfg.id, '/health', { token: internalToken, timeoutMs: 1500 }),
+        ]);
+        health.push({
+          ...cfg,
+          online: Boolean(summary.ok),
+          error: summary.ok ? '' : summary.error || `HTTP ${summary.status}`,
+          sessionCount: summary.json?.sessions?.length ?? 0,
+          workerVersion: egress.json?.version || '',
+        });
+        for (const session of summary.json?.sessions ?? []) sessions.push(session);
+      }),
+    );
+
+    sessions.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+    const totals = sessions.reduce(
+      (acc, s) => {
+        acc.sessions += 1;
+        acc.requests += s.stats?.requests || 0;
+        acc.connects += s.stats?.connects || 0;
+        acc.bytesUp += s.stats?.bytesUp || 0;
+        acc.bytesDown += s.stats?.bytesDown || 0;
+        if (!s.revoked) acc.active += 1;
+        return acc;
+      },
+      { sessions: 0, active: 0, requests: 0, connects: 0, bytesUp: 0, bytesDown: 0 },
+    );
+
+    res.json({ version: config.version, defaultConfig: config.defaultConfig, configs: health, sessions, totals });
+  });
+
+  app.get('/api/sessions/:config/:hash', async (req, res) => {
+    const result = await callWorker(req.params.config, `/internal/sessions/${req.params.hash}`, { token: internalToken });
+    if (!result.ok) return res.status(result.status || 502).json({ error: result.error || 'worker error' });
+    res.json(result.json);
+  });
+
+  app.post('/api/sessions', async (req, res) => {
+    const configs = listConfigs();
+    const requested = String(req.body?.config || config.defaultConfig || configs[0]?.id || '');
+    if (!configs.some((c) => c.id === requested)) {
+      return res.status(400).json({ error: `unknown config: ${requested || '(none provisioned)'}` });
+    }
+    const result = await callWorker(requested, '/internal/sessions', {
+      method: 'POST',
+      body: { label: String(req.body?.label || '').slice(0, 64) },
+      token: internalToken,
+    });
+    if (!result.ok) return res.status(502).json({ error: result.error || 'worker error' });
+    const session = result.json.session;
+    res.status(201).json({ session, url: `/${session.config}/${session.hash}/` });
+  });
+
+  app.post('/api/sessions/:config/:hash/revoke', async (req, res) => {
+    const result = await callWorker(req.params.config, `/internal/sessions/${req.params.hash}/revoke`, {
+      method: 'POST',
+      token: internalToken,
+    });
+    if (!result.ok) return res.status(result.status || 502).json({ error: result.error || 'worker error' });
+    res.json(result.json);
+  });
+
+  app.delete('/api/sessions/:config/:hash', async (req, res) => {
+    const result = await callWorker(req.params.config, `/internal/sessions/${req.params.hash}`, {
+      method: 'DELETE',
+      token: internalToken,
+    });
+    if (!result.ok) return res.status(result.status || 502).json({ error: result.error || 'worker error' });
+    res.json(result.json);
+  });
+
+  app.post('/api/egress-check', async (req, res) => {
+    const configId = String(req.body?.config || config.defaultConfig || listConfigs()[0]?.id || '');
+    if (!configId) return res.status(400).json({ error: 'no config provisioned' });
+    const result = await callWorker(configId, '/internal/egress-check', {
+      method: 'POST',
+      token: internalToken,
+      timeoutMs: 12000,
+    });
+    if (!result.ok) return res.status(502).json({ error: result.error || `HTTP ${result.status}` });
+    res.json({ config: configId, ...result.json });
+  });
+
+  app.get('/api/configs', (req, res) => {
+    res.json({ configs: listConfigs(), defaultConfig: config.defaultConfig });
+  });
+
+  // ---- dashboard ---------------------------------------------------------
+
+  app.use(express.static(path.join(publicDir, 'dashboard'), { index: 'index.html', extensions: ['html'] }));
+
+  // ---- public routing ----------------------------------------------------
+
+  const notFound = (res, message, hint = '') => {
+    res.status(404).type('html').send(
+      `<!doctype html><meta charset="utf-8"><title>xsafe — not found</title>
+       <body style="font:16px/1.5 system-ui;background:#0b0f14;color:#e6edf3;padding:3rem;max-width:44rem;margin:auto">
+       <h1 style="font-size:1.3rem">${message}</h1>
+       <p style="color:#9aa7b4">${hint || 'Check the address, or open <a style="color:#58a6ff" href="/">the dashboard</a>.'}</p></body>`,
+    );
+  };
+
+  app.get('/:configId', (req, res) => {
+    const { configId } = req.params;
+    const known = listConfigs();
+    const match = known.find((c) => c.id === configId);
+    if (!match) return notFound(res, 'Unknown config.', `Provisioned configs: ${known.map((c) => c.id).join(', ') || 'none yet'}.`);
+    res.redirect(302, `/${configId}/`);
+  });
+
+  /**
+   * Friendly URL: /<config>/<target> creates a session and redirects to the
+   * canonical /<config>/<session>/<target>. Anything whose second segment is a
+   * session hash is proxied instead.
+   */
+  const friendly = async (req, res, next) => {
+    const { configId, second } = req.params;
+    if (!listConfigs().some((c) => c.id === configId)) return next();
+    if (/^[a-z0-9]{20,64}$/.test(second)) return next();
+
+    const rest = req.originalUrl.slice(`/${configId}/`.length);
+    const created = await callWorker(configId, '/internal/sessions', { method: 'POST', body: {}, token: internalToken });
+    if (!created.ok) return notFound(res, 'Could not create a session on this config.', created.error || '');
+    const hash = created.json.session.hash;
+    const target = normaliseTarget(rest).replace(/^https?:\/\//, '');
+    res.redirect(302, `/${configId}/${hash}/${target}`);
+  };
+
+  app.get('/:configId/:second', friendly);
+  app.get('/:configId/:second/*', friendly);
+
+  app.use('/:configId', (req, res) => {
+    const configId = req.params.configId;
+    if (!listConfigs().some((c) => c.id === configId)) {
+      return notFound(res, 'Unknown config.', 'Drop a WireGuard .conf into the configs folder and it will appear here.');
+    }
+    if (req.path === `/${configId}/` || req.path === `/${configId}`) {
+      return res.redirect(302, `/?config=${encodeURIComponent(configId)}`);
+    }
+    // app.use('/:configId') strips the mount path; the worker routes on the
+    // full path (it owns /<config>/…), so restore it before proxying.
+    req.url = req.originalUrl;
+    proxy.web(req, res, { target: workerUrl(configId) });
+  });
+
+  const server = http.createServer((req, res) => {
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
+    app(req, res);
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    const match = /^\/([a-z0-9][a-z0-9-]{0,39})\//.exec(req.url || '');
+    const configId = match?.[1];
+    if (!configId || !listConfigs().some((c) => c.id === configId)) {
+      socket.destroy();
+      return;
+    }
+    proxy.ws(req, socket, head, { target: workerUrl(configId) });
+  });
+
+  await new Promise((resolve) => server.listen({ port: config.port, host: '0.0.0.0' }, resolve));
+  log('router_listening', { port: config.port, configs: listConfigs().map((c) => c.id) });
+
+  const shutdown = () => {
+    server.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  return { server, app };
+}

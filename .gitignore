@@ -1,0 +1,11 @@
+node_modules/
+data/
+configs/*.conf
+configs/*.json
+!configs/README.md
+!configs/.gitkeep
+.env
+*.log
+.DS_Store
+tmp/
+coverage/

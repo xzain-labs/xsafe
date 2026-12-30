@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const root = path.resolve(import.meta.dirname, '..');
+
+async function waitFor(url, { attempts = 60, delay = 200 } = {}) {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      const response = await fetch(url);
+      if (response.ok) return await response.json();
+    } catch {
+      /* not up yet */
+    }
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+  throw new Error(`timed out waiting for ${url}`);
+}
+
+function spawnServer(env, label) {
+  const child = spawn(process.execPath, [path.join(root, 'src', 'index.js')], {
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const output = [];
+  child.stdout.on('data', (chunk) => output.push(chunk.toString()));
+  child.stderr.on('data', (chunk) => output.push(chunk.toString()));
+  child.label = label;
+  child.output = output;
+  return child;
+}
+
+test('router + worker serve one session end to end', { timeout: 90000 }, async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-int-data-'));
+  const configsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xsafe-int-configs-'));
+  fs.writeFileSync(path.join(configsDir, 'us-21.conf'), '[Interface]\nPrivateKey = redacted\n');
+  fs.writeFileSync(path.join(configsDir, 'us-21.json'), JSON.stringify({ label: 'US 21', expectIp: '11.11.11.34' }));
+
+  const basePort = 18000 + Math.floor(Math.random() * 400);
+  const routerPort = basePort;
+  const workerPort = basePort + 1;
+  const token = 'integration-token';
+
+  const env = {
+    XSAFE_DATA_DIR: dataDir,
+    XSAFE_CONFIGS_DIR: configsDir,
+    XSAFE_INTERNAL_TOKEN: token,
+    XSAFE_ADMIN_TOKEN: '',
+    NODE_ENV: 'test',
+  };
+
+  const worker = spawnServer(
+    { ...env, XSAFE_ROLE: 'worker', XSAFE_CONFIG: 'us-21', PORT: String(workerPort) },
+    'worker',
+  );
+  const router = spawnServer(
+    {
+      ...env,
+      XSAFE_ROLE: 'router',
+      PORT: String(routerPort),
+      XSAFE_WORKER_URL_US_21: `http://127.0.0.1:${workerPort}`,
+    },
+    'router',
+  );
+
+  t.after(() => {
+    worker.kill('SIGTERM');
+    router.kill('SIGTERM');
+  });
+
+  const origin = `http://127.0.0.1:${routerPort}`;
+  await waitFor(`http://127.0.0.1:${workerPort}/health`);
+  const health = await waitFor(`${origin}/health`);
+  assert.equal(health.ok, true);
+  assert.deepEqual(health.configs, ['us-21']);
+
+  await t.test('dashboard and overview answer', async () => {
+    const page = await fetch(`${origin}/`);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /xsafe/);
+
+    const overview = await (await fetch(`${origin}/api/overview`)).json();
+    assert.equal(overview.configs.length, 1);
+    assert.equal(overview.configs[0].id, 'us-21');
+    assert.equal(overview.configs[0].online, true);
+    assert.equal(overview.configs[0].label, 'US 21');
+    assert.deepEqual(overview.sessions, []);
+  });
+
+  let hash;
+
+  await t.test('a session can be created through the API', async () => {
+    const response = await fetch(`${origin}/api/sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ config: 'us-21', label: 'test' }),
+    });
+    assert.equal(response.status, 201);
+    const body = await response.json();
+    hash = body.session.hash;
+    assert.match(hash, /^[a-z2-7]{26}$/);
+    assert.equal(body.url, `/us-21/${hash}/`);
+  });
+
+  await t.test('the launcher page carries config, session and bootstrap', async () => {
+    const response = await fetch(`${origin}/us-21/${hash}/example.com`);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /window\.__XSAFE__ = /);
+    assert.match(html, new RegExp(`/us-21/${hash}/uv/uv.bundle.js`));
+    assert.match(html, /"session":"[a-z2-7]{26}"/);
+    assert.match(html, /"target":"example\.com"/);
+    assert.match(html, /id="frame"/);
+  });
+
+  await t.test('the ultraviolet config is generated per session', async () => {
+    const response = await fetch(`${origin}/us-21/${hash}/uv/uv.config.js`);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /javascript/);
+    const script = await response.text();
+    assert.match(script, new RegExp(`prefix: "/us-21/${hash}/service/"`));
+    assert.match(script, new RegExp(`sw: "/us-21/${hash}/uv/uv.sw.js"`));
+  });
+
+  await t.test('engine assets are served under the session scope', async () => {
+    const sw = await fetch(`${origin}/us-21/${hash}/uv/sw.js`);
+    assert.equal(sw.status, 200);
+    assert.match(await sw.text(), /importScripts/);
+
+    const epoxy = await fetch(`${origin}/us-21/${hash}/epoxy/index.mjs`);
+    assert.equal(epoxy.status, 200);
+  });
+
+  await t.test('client-reported history lands on the session record', async () => {
+    const beacon = await fetch(`${origin}/us-21/${hash}/_history`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://duckduckgo.com/?q=instinct' }),
+    });
+    assert.equal(beacon.status, 204);
+
+    const detail = await (await fetch(`${origin}/api/sessions/us-21/${hash}`)).json();
+    assert.equal(detail.session.history[0].host, 'duckduckgo.com');
+    assert.equal(detail.session.history[0].path, '/?q=instinct');
+  });
+
+  await t.test('unknown sessions and configs are refused', async () => {
+    const unknownSession = await fetch(`${origin}/us-21/${'z'.repeat(26)}/example.com`);
+    assert.equal(unknownSession.status, 404);
+
+    const unknownConfig = await fetch(`${origin}/nope-1/${hash}/example.com`);
+    assert.equal(unknownConfig.status, 404);
+  });
+
+  await t.test('friendly URLs create a session and redirect to the canonical form', async () => {
+    const response = await fetch(`${origin}/us-21/example.com`, { redirect: 'manual' });
+    assert.equal(response.status, 302);
+    const location = response.headers.get('location');
+    assert.match(location, /^\/us-21\/[a-z2-7]{26}\/example\.com$/);
+  });
+
+  await t.test('revoking a session stops it immediately', async () => {
+    const revoke = await fetch(`${origin}/api/sessions/us-21/${hash}/revoke`, { method: 'POST' });
+    assert.equal(revoke.status, 200);
+    const after = await fetch(`${origin}/us-21/${hash}/example.com`);
+    assert.equal(after.status, 404);
+  });
+
+  await t.test('admin token is enforced when set', async () => {
+    const guarded = spawnServer(
+      {
+        ...env,
+        XSAFE_ROLE: 'router',
+        XSAFE_ADMIN_TOKEN: 'secret-token',
+        PORT: String(workerPort + 2),
+        XSAFE_WORKER_URL_US_21: `http://127.0.0.1:${workerPort}`,
+      },
+      'router-auth',
+    );
+    t.after(() => guarded.kill('SIGTERM'));
+    const guardedOrigin = `http://127.0.0.1:${workerPort + 2}`;
+    await waitFor(`${guardedOrigin}/health`);
+
+    const denied = await fetch(`${guardedOrigin}/api/overview`);
+    assert.equal(denied.status, 401);
+
+    const allowed = await fetch(`${guardedOrigin}/api/overview`, {
+      headers: { authorization: 'Bearer secret-token' },
+    });
+    assert.equal(allowed.status, 200);
+  });
+});
