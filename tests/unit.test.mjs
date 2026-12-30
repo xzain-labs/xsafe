@@ -33,6 +33,7 @@ import {
 import { SessionStore } from '../src/store.js';
 import { listConfigs } from '../src/router.js';
 import { CookieJar, domainMatches, pathMatches } from '../src/cookies.js';
+import { backoffMs, RetryGate } from '../src/backoff.js';
 import { normaliseConfig, summariseConfig, isFullTunnel, describeChanges } from '../src/wireguard.js';
 
 const PROTON_CONF = `[Interface]
@@ -605,4 +606,56 @@ test('process groups: the exec\'d process carries the configured supplementary g
   );
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, new RegExp(`\\b${gid}\\b`), `expected gid ${gid} in the process groups`);
+});
+
+test('retries back off exponentially and stop repeating the same line', () => {
+  assert.equal(backoffMs(0), 0);
+  assert.equal(backoffMs(1), 5000);
+  assert.equal(backoffMs(2), 10000);
+  assert.equal(backoffMs(3), 20000);
+  assert.equal(backoffMs(20), 300000); // capped at five minutes
+
+  const gate = new RetryGate({ base: 5000, max: 300000 });
+  const key = 'config:us-21';
+  const first = gate.recordFailure(key, 'No such image', 1000);
+  assert.equal(first.log, true, 'the first failure is always worth a line');
+  assert.equal(first.delayMs, 5000);
+
+  // Same message: the next attempt is not allowed yet.
+  assert.equal(gate.shouldAttempt(key, 2000), false);
+  assert.equal(gate.shouldAttempt(key, 6000), true);
+
+  // Twenty identical failures must not produce twenty lines: only the first,
+  // each doubling, and a message change.
+  let now = 6000;
+  let logged = 0;
+  for (let i = 0; i < 20; i += 1) {
+    const result = gate.recordFailure(key, 'No such image', now);
+    if (result.log) logged += 1;
+    now += result.delayMs;
+  }
+  assert.ok(logged <= 6, `expected a bounded number of log lines, got ${logged}`);
+
+  // A different message is news.
+  const changed = gate.recordFailure(key, 'pull access denied', now);
+  assert.equal(changed.log, true);
+  assert.equal(changed.messageChanged, true);
+
+  gate.recordSuccess(key);
+  assert.equal(gate.snapshot(key).failures, 0);
+  assert.equal(gate.shouldAttempt(key, 16001), true);
+});
+
+test('the provisioner pulls missing images once and gates its retries', () => {
+  const source = fs.readFileSync(path.join(rootDir, 'src', 'provisioner.js'), 'utf8');
+  assert.match(source, /docker\.pull\(/, 'a missing image must be pulled, not just reported');
+  assert.match(source, /image_pull_started/);
+  assert.match(source, /image_pull_finished/);
+  assert.match(source, /image_pull_failed/);
+  assert.match(source, /await ensureImages\(docker, ctx\)/, 'images are ensured before containers are created');
+  // Failures go through the gate, so a broken config cannot flood the log.
+  assert.match(source, /ctx\.gate\.recordFailure\(id, err\.message\)/);
+  assert.match(source, /if \(shouldLog\)/);
+  // Normalisation is cached per file hash rather than rewritten every tick.
+  assert.match(source, /cached\.rawSha !== rawSha/);
 });

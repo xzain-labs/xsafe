@@ -125,7 +125,18 @@ Every way an app container can exit on a clean Ubuntu box, what it needs, and wh
 | Caddy config rejected | a valid Caddyfile | both Caddyfiles are validated with `caddy validate` in the test suite |
 | worker started without `XSAFE_CONFIG` | the provisioner always sets it | exits 1 with the variable name |
 | session store file corrupt | a readable JSON document | the bad file is renamed `*.corrupt-<ts>` and the store starts empty; nothing exits |
+| egress or worker image absent on a fresh box | a pull | the provisioner pulls it itself, logging `image_pull_started` then `image_pull_finished` with layer count, size and duration; a failed pull logs once and backs off instead of repeating every five seconds |
 | stale image after a pull | a rebuild | `scripts/up.sh` always builds; the dashboard footer shows the build SHA so a stale image is visible |
+
+### 4.9 Provisioner retry behaviour
+
+The provisioner polls the configs directory every five seconds. Three rules keep that from turning into a log flood, which is what a single missing image produced on a real box (hundreds of identical lines hiding everything else):
+
+1. **Images first.** Both images are checked before any container is created, and a missing one is pulled. Pull progress is one line at the start and one at the end, with layers, megabytes and seconds. A pull failure logs once and backs off; nothing else is attempted until it clears.
+2. **Backoff per config.** A failing config is retried on 5s → 10s → 20s … capped at five minutes. Its error is logged on the first failure, again only when the message changes or the backoff doubles, and never on every tick. A success resets the gate.
+3. **Normalise on change.** The WireGuard normalisation runs when the source file's hash changes, not on every attempt. The normalised file, its hash and the summary are cached in memory for the life of the process.
+
+Steady state after a successful start is silent: one `provisioner_ready`, then `image_pull_*` only if an image was missing, `config_normalised` only if the file changed, `egress_created` / `worker_created` once per config, and `egress_verified` (or `egress_leak_detected`) after the check. The five-second tick prints nothing while everything matches.
 
 ## 5. Sessions
 

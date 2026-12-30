@@ -7,6 +7,7 @@ import Docker from 'dockerode';
 import { config } from './env.js';
 import { slugify, isConfigId } from './util.js';
 import { normaliseConfig, describeChanges, summariseConfig, isFullTunnel } from './wireguard.js';
+import { RetryGate } from './backoff.js';
 
 const POLL_MS = Math.max(2, Number(process.env.XSAFE_POLL_SECONDS || 5)) * 1000;
 const NETWORK = process.env.XSAFE_NETWORK || 'xsafe';
@@ -51,6 +52,80 @@ async function removeContainer(docker, name) {
   } catch (err) {
     if (err.statusCode !== 404) throw err;
   }
+}
+
+async function imagePresent(docker, image) {
+  try {
+    await docker.getImage(image).inspect();
+    return true;
+  } catch (err) {
+    if (err.statusCode === 404) return false;
+    throw err;
+  }
+}
+
+/**
+ * Pulls an image and reports progress once. Layers are counted by id so the
+ * byte total is the image size rather than the sum of every progress event.
+ */
+function pullImage(docker, image) {
+  return new Promise((resolve, reject) => {
+    docker.pull(image, (err, stream) => {
+      if (err) return reject(err);
+      const layerBytes = new Map();
+      docker.modem.followProgress(
+        stream,
+        (progressErr, output) => {
+          if (progressErr) return reject(progressErr);
+          const bytes = [...layerBytes.values()].reduce((total, size) => total + size, 0);
+          resolve({ bytes, layers: layerBytes.size || (output ? output.length : 0) });
+        },
+        (event) => {
+          if (event && event.id && event.progressDetail && event.progressDetail.total) {
+            layerBytes.set(event.id, event.progressDetail.total);
+          }
+        },
+      );
+    });
+  });
+}
+
+/**
+ * Both images are needed before any container can be created. Pulling is done
+ * once per image with its own gate, so a slow pull does not produce a line per
+ * retry and a failed pull backs off instead of spinning.
+ */
+async function ensureImages(docker, ctx) {
+  for (const image of [ctx.workerImage, ctx.egressImage]) {
+    const key = `image:${image}`;
+    if (!ctx.gate.shouldAttempt(key)) return false;
+    try {
+      if (!(await imagePresent(docker, image))) {
+        const started = Date.now();
+        log('image_pull_started', { image });
+        const result = await pullImage(docker, image);
+        log('image_pull_finished', {
+          image,
+          layers: result.layers,
+          megabytes: Math.round(result.bytes / 1024 / 1024),
+          seconds: Math.round((Date.now() - started) / 1000),
+        });
+      }
+      ctx.gate.recordSuccess(key);
+    } catch (err) {
+      const { log: shouldLog, delayMs, failures } = ctx.gate.recordFailure(key, err.message);
+      if (shouldLog) {
+        log('image_pull_failed', {
+          image,
+          error: err.message,
+          failures,
+          retryInSeconds: Math.round(delayMs / 1000),
+        });
+      }
+      return false;
+    }
+  }
+  return true;
 }
 
 async function ensureNetwork(docker) {
@@ -123,7 +198,7 @@ async function ensureEgress(docker, { id, hostConfigFile, network, confSha }) {
   return { name, created: true };
 }
 
-async function ensureWorker(docker, { id, egressName, hostData, token, egressSha }) {
+async function ensureWorker(docker, { id, egressName, hostData, token, egressSha, image = WORKER_IMAGE }) {
   const name = `xsafe-worker-${id}`;
   const existing = await findContainer(docker, name);
   if (existing) {
@@ -136,7 +211,7 @@ async function ensureWorker(docker, { id, egressName, hostData, token, egressSha
 
   const container = await docker.createContainer({
     name,
-    Image: WORKER_IMAGE,
+    Image: image,
     Labels: labels({ 'xsafe.role': 'worker', 'xsafe.config': id, 'xsafe.egress-sha': egressSha }),
     Env: [
       'XSAFE_ROLE=worker',
@@ -302,6 +377,11 @@ async function reconcile(docker, ctx) {
     .filter((file) => file.toLowerCase().endsWith('.conf'))
     .sort();
 
+  if (files.length && !(await ensureImages(docker, ctx))) {
+    // No image, no container: the image gate owns the logging until it clears.
+    return;
+  }
+
   const keep = new Set();
   for (const file of files) {
     const id = slugify(file);
@@ -314,24 +394,36 @@ async function reconcile(docker, ctx) {
       continue;
     }
     keep.add(id);
-    try {
-      // Normalise before anything runs: Proton configs that pin a routing table
-      // silently egress from the host otherwise (SPEC §6.1).
-      const original = fs.readFileSync(path.join(config.configsDir, file), 'utf8');
-      const { text: normalised, changes } = normaliseConfig(original);
-      const summary = summariseConfig(normalised);
-      const wgDir = path.join(config.dataDir, 'wg');
-      await fsp.mkdir(wgDir, { recursive: true });
-      const normalisedFile = path.join(wgDir, `${id}.conf`);
-      await fsp.writeFile(normalisedFile, normalised, { mode: 0o600 });
-      const confSha = crypto.createHash('sha256').update(normalised).digest('hex').slice(0, 16);
+    if (!ctx.gate.shouldAttempt(id)) continue;
 
-      if (changes.length) {
-        log('config_normalised', { config: id, changes: describeChanges(changes), removedLines: changes.length });
+    try {
+      const raw = fs.readFileSync(path.join(config.configsDir, file), 'utf8');
+      const rawSha = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16);
+      const cached = ctx.normalised.get(id);
+      let confSha;
+
+      if (!cached || cached.rawSha !== rawSha) {
+        // Normalise on change, not on every attempt: Proton configs that pin a
+        // routing table silently egress from the host otherwise (SPEC §6.1).
+        const { text: normalised, changes } = normaliseConfig(raw);
+        const summary = summariseConfig(normalised);
+        const wgDir = path.join(config.dataDir, 'wg');
+        await fsp.mkdir(wgDir, { recursive: true });
+        await fsp.writeFile(path.join(wgDir, `${id}.conf`), normalised, { mode: 0o600 });
+        confSha = crypto.createHash('sha256').update(normalised).digest('hex').slice(0, 16);
+        ctx.normalised.set(id, { rawSha, confSha, summary, changes });
+
+        if (changes.length) {
+          log('config_normalised', { config: id, changes: describeChanges(changes), removedLines: changes.length });
+        }
+        if (!isFullTunnel(summary)) {
+          log('config_not_full_tunnel', { config: id, allowedIps: summary.allowedIps });
+        }
+      } else {
+        confSha = cached.confSha;
       }
-      if (!isFullTunnel(summary)) {
-        log('config_not_full_tunnel', { config: id, allowedIps: summary.allowedIps });
-      }
+
+      const { summary, changes } = ctx.normalised.get(id);
 
       const egress = await ensureEgress(docker, {
         id,
@@ -345,10 +437,20 @@ async function reconcile(docker, ctx) {
         hostData: ctx.hostData,
         token: ctx.token,
         egressSha: confSha,
+        image: ctx.workerImage,
       });
       await verifyEgress({ id, token: ctx.token, confSha, changes, summary });
+      ctx.gate.recordSuccess(id);
     } catch (err) {
-      log('config_failed', { config: id, error: err.message });
+      const { log: shouldLog, delayMs, failures } = ctx.gate.recordFailure(id, err.message);
+      if (shouldLog) {
+        log('config_failed', {
+          config: id,
+          error: err.message,
+          failures,
+          retryInSeconds: Math.round(delayMs / 1000),
+        });
+      }
     }
   }
   await prune(docker, keep);
@@ -374,12 +476,23 @@ async function main() {
   const paths = await hostPaths(docker);
   log('provisioner_ready', { configsDir: config.configsDir, poll: POLL_MS / 1000 });
 
+  const gate = new RetryGate();
+  const normalised = new Map();
   let running = false;
   const tick = async () => {
     if (running) return;
     running = true;
     try {
-      await reconcile(docker, { hostConfigs: paths.configs, hostData: paths.data, network: NETWORK, token });
+      await reconcile(docker, {
+        hostConfigs: paths.configs,
+        hostData: paths.data,
+        network: NETWORK,
+        token,
+        gate,
+        normalised,
+        workerImage: WORKER_IMAGE,
+        egressImage: EGRESS_IMAGE,
+      });
     } catch (err) {
       log('reconcile_failed', { error: err.message });
     } finally {
