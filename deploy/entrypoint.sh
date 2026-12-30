@@ -34,8 +34,21 @@ prepare_data() {
 	fi
 }
 
+# gosu replaces supplementary groups with the target user's, so a GID passed in
+# with group_add would be dropped. Make it a real group membership instead.
+join_docker_group() {
+	[ -n "${XSAFE_DOCKER_GID:-}" ] || return 0
+	if ! getent group "$XSAFE_DOCKER_GID" >/dev/null 2>&1; then
+		groupadd -g "$XSAFE_DOCKER_GID" xsafe-docker 2>/dev/null || true
+	fi
+	GROUP_NAME="$(getent group "$XSAFE_DOCKER_GID" | cut -d: -f1)"
+	[ -n "$GROUP_NAME" ] || return 0
+	usermod -aG "$GROUP_NAME" "$APP_USER" 2>/dev/null || true
+}
+
 if [ "$(id -u)" = "0" ]; then
 	prepare_data
+	join_docker_group
 	if [ ! -w "$DATA_DIR" ]; then
 		echo "xsafe: $DATA_DIR is still not writable after preparation. Check the mount and its permissions." >&2
 		exit 1

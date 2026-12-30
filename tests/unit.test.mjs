@@ -398,3 +398,58 @@ test('the supported start path always rebuilds, and the entrypoint comes from th
   assert.match(compose, /\.\/deploy\/entrypoint\.sh:\/usr\/local\/bin\/xsafe-entrypoint:ro/);
   assert.match(compose, /XSAFE_GIT_SHA/);
 });
+
+test('up.sh resolves the docker socket group and fails loudly without a socket', () => {
+  const scriptPath = path.join(rootDir, 'scripts', 'up.sh');
+  execFileSync('sh', ['-n', scriptPath]);
+  const script = fs.readFileSync(scriptPath, 'utf8');
+
+  assert.match(script, /stat -c %g "\$SOCKET"/);
+  assert.match(script, /getent group docker/);
+  assert.match(script, /export XSAFE_DOCKER_GID/);
+  assert.match(script, /no Docker socket at/);
+  assert.match(script, /exit 1/);
+  assert.match(script, /XSAFE_DOCKER_GID=/); // persisted into .env for later compose calls
+
+  if (!fs.existsSync('/var/run/docker.sock')) {
+    let failure = null;
+    try {
+      execFileSync('sh', [scriptPath], { cwd: rootDir, stdio: 'pipe', encoding: 'utf8' });
+    } catch (err) {
+      failure = err;
+    }
+    assert.ok(failure, 'expected up.sh to fail without a docker socket');
+    assert.match(String(failure.stderr), /no Docker socket at/);
+  }
+});
+
+test('only the provisioner gets the docker group, and it is required', () => {
+  const compose = fs.readFileSync(path.join(rootDir, 'docker-compose.yml'), 'utf8');
+  const provisionerBlock = compose.slice(compose.indexOf('\n  provisioner:'), compose.indexOf('\nnetworks:'));
+  assert.match(provisionerBlock, /group_add:/);
+  assert.match(provisionerBlock, /\$\{XSAFE_DOCKER_GID:\?/);
+
+  const edgeBlock = compose.slice(compose.indexOf('\n  edge:'), compose.indexOf('\n  router:'));
+  const routerBlock = compose.slice(compose.indexOf('\n  router:'), compose.indexOf('\n  provisioner:'));
+  assert.doesNotMatch(edgeBlock, /group_add/);
+  assert.doesNotMatch(routerBlock, /group_add/);
+});
+
+test('the provisioner tells socket-missing apart from socket-denied and never crash-loops', () => {
+  const source = fs.readFileSync(path.join(rootDir, 'src', 'provisioner.js'), 'utf8');
+  assert.match(source, /docker_socket_missing/);
+  assert.match(source, /docker_socket_denied/);
+  assert.match(source, /ENOENT/);
+  assert.match(source, /EACCES/);
+  assert.match(source, /XSAFE_DOCKER_GID/);
+  // No exit on the socket path: it retries, so `compose ps` stays readable.
+  const socketFn = source.slice(source.indexOf('async function waitForDocker'), source.indexOf('async function prune'));
+  assert.doesNotMatch(socketFn, /process\.exit/);
+});
+
+test('the entrypoint turns the docker gid into a real group membership', () => {
+  const script = fs.readFileSync(path.join(rootDir, 'deploy', 'entrypoint.sh'), 'utf8');
+  assert.match(script, /XSAFE_DOCKER_GID/);
+  assert.match(script, /groupadd -g "\$XSAFE_DOCKER_GID"/);
+  assert.match(script, /usermod -aG/);
+});

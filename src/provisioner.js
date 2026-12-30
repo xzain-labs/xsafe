@@ -253,6 +253,40 @@ async function verifyEgress({ id, token, confSha, changes, summary }) {
   return status;
 }
 
+/**
+ * The socket is either absent (ENOENT: not mounted) or unreadable (EACCES: the
+ * process is not in the docker group). They need different fixes, so they get
+ * different messages. Neither one exits: a crash loop prints the same line
+ * forever and hides the cause.
+ */
+async function waitForDocker(docker, socketPath) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await docker.ping();
+      if (attempt > 0) log('docker_connected', { socketPath });
+      return true;
+    } catch (err) {
+      const code = err.code || '';
+      if (code === 'ENOENT') {
+        log('docker_socket_missing', {
+          socketPath,
+          error: err.message,
+          fix: 'the socket is not mounted into this container: mount /var/run/docker.sock at the same path',
+        });
+      } else if (code === 'EACCES') {
+        log('docker_socket_denied', {
+          socketPath,
+          error: err.message,
+          fix: 'the socket exists but this user cannot open it: start with ./scripts/up.sh so XSAFE_DOCKER_GID is set and the entrypoint joins that group',
+        });
+      } else {
+        log('docker_unavailable', { socketPath, error: err.message });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 30000));
+    }
+  }
+}
+
 async function prune(docker, keepIds) {
   const list = await docker.listContainers({ all: true, filters: { label: ['xsafe.managed=true'] } });
   for (const entry of list) {
@@ -331,14 +365,10 @@ async function main() {
   await fsp.mkdir(config.dataDir, { recursive: true });
   const token = await ensureInternalToken();
 
-  const docker = new Docker({ socketPath: process.env.DOCKER_SOCKET || '/var/run/docker.sock' });
-  try {
-    await docker.ping();
-  } catch (err) {
-    log('docker_unavailable', { error: err.message });
-    console.error('xsafe provisioner needs /var/run/docker.sock. Is it mounted?');
-    process.exit(1);
-  }
+  const socketPath = process.env.DOCKER_SOCKET || '/var/run/docker.sock';
+  const docker = new Docker({ socketPath });
+  const connected = await waitForDocker(docker, socketPath);
+  if (!connected) return;
 
   await ensureNetwork(docker);
   const paths = await hostPaths(docker);

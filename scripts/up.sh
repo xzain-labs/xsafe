@@ -14,6 +14,32 @@ if [ ! -f .env ]; then
 	echo "created .env from .env.example"
 fi
 
+SOCKET=/var/run/docker.sock
+if [ ! -S "$SOCKET" ]; then
+	echo "xsafe: no Docker socket at $SOCKET. Install Docker (https://get.docker.com) and make sure the daemon is running, then run this again." >&2
+	exit 1
+fi
+
+# The provisioner needs the socket inside the container. The socket keeps the
+# host group id, so that id is what has to be added; docker group membership of
+# the host user is irrelevant inside the container.
+XSAFE_DOCKER_GID="$(stat -c %g "$SOCKET" 2>/dev/null || true)"
+if [ -z "$XSAFE_DOCKER_GID" ]; then
+	XSAFE_DOCKER_GID="$(getent group docker | cut -d: -f3)"
+fi
+if [ -z "$XSAFE_DOCKER_GID" ]; then
+	echo "xsafe: could not read the group id of $SOCKET. Run: stat -c %g $SOCKET" >&2
+	exit 1
+fi
+export XSAFE_DOCKER_GID
+
+# Persist it so later `docker compose logs/ps/down` calls work without re-exporting.
+if grep -q '^XSAFE_DOCKER_GID=' .env 2>/dev/null; then
+	sed -i "s|^XSAFE_DOCKER_GID=.*|XSAFE_DOCKER_GID=$XSAFE_DOCKER_GID|" .env
+else
+	printf '\nXSAFE_DOCKER_GID=%s\n' "$XSAFE_DOCKER_GID" >> .env
+fi
+
 mkdir -p configs data
 
 XSAFE_GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"

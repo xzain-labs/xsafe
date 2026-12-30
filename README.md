@@ -47,6 +47,15 @@ use `docker compose up -d --build` — every time, not only the first.
 The entrypoint (`deploy/entrypoint.sh`) is bind-mounted from the repo, so fixes
 to it apply with a plain `up -d`; application code still needs the rebuild.
 
+`scripts/up.sh` also reads the Docker socket's group id into `XSAFE_DOCKER_GID`
+(the provisioner needs it, and `docker compose` refuses to start without it).
+It is written into `.env`, so later `docker compose ps/logs/down` calls work.
+If you run compose by hand, export it yourself:
+
+```bash
+export XSAFE_DOCKER_GID=$(stat -c %g /var/run/docker.sock)
+```
+
 The dashboard token: set `XSAFE_ADMIN_TOKEN` in `.env`, or leave it empty and
 the router generates one on first start into `data/.admin-token` (mode 0600) and
 logs where it put it.

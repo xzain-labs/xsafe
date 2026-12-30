@@ -58,6 +58,11 @@ services:
   provisioner:
     <<: *app
     command: ["node", "src/provisioner.js"]
+    # Only the provisioner talks to the daemon. Required on purpose: starting
+    # without it produces a provisioner that cannot read the socket, which is
+    # the failure this guards. scripts/up.sh sets and persists it.
+    group_add:
+      - "${XSAFE_DOCKER_GID:?XSAFE_DOCKER_GID is not set — run ./scripts/up.sh instead of docker compose directly}" 
     environment:
       XSAFE_ROLE: provisioner
       XSAFE_CONFIGS_DIR: /configs
