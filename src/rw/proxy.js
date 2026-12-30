@@ -252,6 +252,7 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
   const origin = decodeProxyUrl(req.headers.origin || '');
   if (origin) headers.origin = originOf(origin) || origin;
 
+
   let body = null;
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     try {

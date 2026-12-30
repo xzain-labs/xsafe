@@ -74,6 +74,14 @@ Verified on 30 Dec 2026 in Chrome 159:
   (thumbnails, sidebar, metadata, 1 `<video>` element) and the player shows
   YouTube's own "Sign in to confirm you're not a bot" gate from this datacenter
   IP. The player config and the `googlevideo` media path are not done yet.
+- `https://www.youtube.com/embed/jNQXAC9IVRw` — the embed page loads, `ytcfg`
+  fills in and the player element exists, but the player refuses with
+  "Video player configuration error 153". The player's own error map
+  (`base.js`) names 153 `embedder.identity.missing.referrer` and 152
+  `embedder.identity.denied`: it wants the embedder's identity and does not
+  accept ours. Sending `https://www.youtube.com/` as the referrer moves it to
+  152, so the check is live and it rejects the identity rather than ignoring
+  it. The decisive test is the deployed https origin, not `http://127.0.0.1`.
 
 ## Known gaps
 

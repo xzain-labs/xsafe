@@ -137,6 +137,25 @@ export function rewriteJs(code, { base = '', pageUrl = '' } = {}) {
       edits.push({ start: token.start, end: member.end, text: `${DOC}.cookie` });
       continue;
     }
+    if (objectName !== 'document' && memberName === 'location') {
+      // self.location / window.location / top.location / parent.location:
+      // same members, same replacements, one token further along.
+      const nextDot = tokens[i + 3];
+      const nextMember = tokens[i + 4];
+      if (nextDot && nextDot.type.label === '.' && nextMember && nextMember.type.label === 'name') {
+        const name = nextMember.value;
+        if (STRING_OF_LOCATION.has(name)) {
+          const value = name === 'origin' ? origin : name === 'protocol' ? `${origin.split(':')[0]}:` : host;
+          if (value) edits.push({ start: token.start, end: nextMember.end, text: literal(value) });
+          continue;
+        }
+        if (MEMBER_OF_LOCATION.has(name)) {
+          edits.push({ start: token.start, end: nextMember.end, text: `${LOC}.${name}` });
+          continue;
+        }
+      }
+      continue;
+    }
     if (objectName === 'document' && memberName === 'location') {
       // document.location.hostname & friends: rewrite the member after it.
       const nextDot = tokens[i + 3];
