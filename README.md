@@ -51,6 +51,53 @@ docker compose up --build
 
 Check the egress before handing out a session URL: dashboard → **Check egress IP**. It must show the config's expected IP and country.
 
+## Ports and HTTPS
+
+The default run publishes **80 only**, because a fresh box often already has
+something on 443 (tailscale serve, another reverse proxy) and a first run
+without a domain does not need TLS. The dashboard is then at
+`http://SERVER_IP/`.
+
+For a real domain with automatic certificates:
+
+```bash
+# .env
+XSAFE_DOMAIN=xsafe.example.com
+
+docker compose -f docker-compose.yml -f deploy/tls.yml up -d
+```
+
+Caddy gets and renews the certificate itself; DNS must point at the box and
+both 80 and 443 must be reachable from the internet.
+
+Overrides, when the defaults collide with something already running:
+
+| Variable | Default | Use |
+| --- | --- | --- |
+| `XSAFE_HTTP_PORT` | `80` | move plain HTTP |
+| `XSAFE_HTTPS_PORT` | `443` | move HTTPS (only with `deploy/tls.yml`) |
+| `XSAFE_BIND_IP` | `0.0.0.0` | bind to one address instead of every interface |
+
+### "address already in use" on 443
+
+`failed to bind host port 0.0.0.0:443/tcp: address already in use` means another
+process owns 443 on some interface — on Ubuntu with Tailscale that is usually
+`tailscaled` on the tailscale address. A wildcard bind collides with it. Fix by
+either not publishing 443 (the default), setting `XSAFE_HTTPS_PORT=8443`, or
+setting `XSAFE_BIND_IP` to the address you actually want. Check with:
+
+```bash
+sudo ss -ltnp | grep -E ':80|:443'
+```
+
+## Volume ownership
+
+`./data` is written by the container's `node` user. The image entrypoint starts
+as root, creates and chowns `/data` (and the internal token, mode 0600), then
+drops to `node` before running the app — the process itself is never root. If
+you run the image with `--user`, that user must own `./data`, and the
+entrypoint says so plainly instead of failing with EACCES.
+
 ## Commands
 
 ```bash

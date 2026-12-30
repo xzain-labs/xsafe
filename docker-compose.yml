@@ -19,9 +19,11 @@ services:
   edge:
     image: caddy:2-alpine
     restart: unless-stopped
+    # Only plain HTTP by default: a fresh box often already has something on
+    # 443 (tailscale serve, another reverse proxy), and a first run without a
+    # domain does not need TLS. Add deploy/tls.yml to publish 443.
     ports:
-      - "${XSAFE_HTTP_PORT:-80}:80"
-      - "${XSAFE_HTTPS_PORT:-443}:443"
+      - "${XSAFE_BIND_IP:-0.0.0.0}:${XSAFE_HTTP_PORT:-80}:80"
     environment:
       XSAFE_DOMAIN: ${XSAFE_DOMAIN:-}
     volumes:

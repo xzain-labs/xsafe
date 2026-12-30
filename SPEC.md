@@ -99,6 +99,12 @@ Traffic with no tunnel config in the path egresses straight from the server. Tha
 
 Canonicalisation: `/us/duckduckgo.com` (config alias, no session) creates a session, picks the config, and redirects to `/us-21/<hash>/duckduckgo.com`. The hash is 128 random bits, base32, lowercase, 26 chars, checked against `^[a-z0-9]{8,64}$` on every route.
 
+### 4.7 Edge, ports and container user
+
+- **Edge.** Caddy terminates TLS and proxies to the router. It is domain-driven: `XSAFE_DOMAIN` set means automatic certificates for that name; empty means plain HTTP on `:80`, which is what a first run needs. The Caddyfile contains no hostnames of its own.
+- **Ports.** Only `80` is published by default. `443` lives in `deploy/tls.yml`, added with a second `-f`, because a fresh Ubuntu box frequently has something on 443 already (Tailscale's `tailscaled`, another reverse proxy) and a wildcard bind collides with a specific-address listener. `XSAFE_HTTP_PORT`, `XSAFE_HTTPS_PORT` and `XSAFE_BIND_IP` override the defaults; the README documents the collision and how to inspect it with `ss -ltnp`.
+- **Container user.** The app must not run as root, but a named or host-mounted volume at `/data` arrives root-owned and masks the image's build-time `chown`. The entrypoint therefore starts as root, creates `/data`, `/data/wg` and the internal token (0600), chowns them to `node`, then `exec gosu node:node` for the real process. If the container is started with `--user` and cannot write `/data`, it exits with a plain explanation instead of an EACCES stack.
+
 ## 5. Sessions
 
 ### 5.1 Record

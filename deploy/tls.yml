@@ -1,0 +1,14 @@
+# Adds HTTPS on 443 for a real domain.
+#
+#   docker compose -f docker-compose.yml -f deploy/tls.yml up -d
+#
+# Requires XSAFE_DOMAIN set in .env, DNS pointing at the box, and ports 80 and
+# 443 reachable from the internet so Caddy can complete the ACME challenge.
+# If something else already owns 443 on this host (tailscale serve, another
+# reverse proxy), either set XSAFE_HTTPS_PORT to a free port and forward to it,
+# or set XSAFE_BIND_IP to the address you want to bind.
+
+services:
+  edge:
+    ports:
+      - "${XSAFE_BIND_IP:-0.0.0.0}:${XSAFE_HTTPS_PORT:-443}:443"

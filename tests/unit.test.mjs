@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
 import {
@@ -226,4 +227,34 @@ test('a split-tunnel config is not mistaken for a full tunnel', () => {
   const split = `[Interface]\nPrivateKey = k=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p=\nAllowedIPs = 10.0.0.0/24\nEndpoint = 1.2.3.4:51820\n`;
   assert.equal(isFullTunnel(summariseConfig(split)), false);
   assert.equal(isFullTunnel(summariseConfig(normaliseConfig(PROTON_CONF).text)), true);
+});
+
+test('the container entrypoint is valid sh, fixes /data and drops privileges', () => {
+  const scriptPath = path.join(import.meta.dirname, '..', 'deploy', 'entrypoint.sh');
+  execFileSync('sh', ['-n', scriptPath]);
+  const script = fs.readFileSync(scriptPath, 'utf8');
+
+  assert.match(script, /exec gosu "\$APP_USER:\$APP_GROUP" "\$@"/);
+  assert.match(script, /chown -R "\$APP_USER:\$APP_GROUP" \/data/);
+  assert.match(script, /chmod 700 \/data/);
+  assert.match(script, /\.internal-token/);
+  assert.match(script, /chmod 600/);
+
+  const dockerfile = fs.readFileSync(path.join(import.meta.dirname, '..', 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /ENTRYPOINT \["\/usr\/local\/bin\/xsafe-entrypoint"\]/);
+  assert.match(dockerfile, /gosu/);
+  // Privileges are dropped by the entrypoint, so there is no USER directive
+  // that would skip the volume fixup.
+  assert.doesNotMatch(dockerfile, /^USER /m);
+});
+
+test('only plain HTTP is published by default; HTTPS is opt-in', () => {
+  const root = path.join(import.meta.dirname, '..');
+  const compose = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8');
+  assert.match(compose, /\$\{XSAFE_BIND_IP:-0\.0\.0\.0\}:\$\{XSAFE_HTTP_PORT:-80\}:80/);
+  assert.doesNotMatch(compose, /:443/);
+
+  const tls = fs.readFileSync(path.join(root, 'deploy', 'tls.yml'), 'utf8');
+  assert.match(tls, /XSAFE_HTTPS_PORT:-443\}:443/);
+  assert.match(tls, /XSAFE_BIND_IP/);
 });
