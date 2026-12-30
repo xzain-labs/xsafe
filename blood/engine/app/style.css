@@ -1,0 +1,249 @@
+:root {
+  --bg: #0b0f14;
+  --panel: #111823;
+  --line: #1d2633;
+  --text: #e6edf3;
+  --muted: #8b98a7;
+  --accent: #58a6ff;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --bad: #f85149;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+
+.brand {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+}
+
+.address {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+}
+
+.address input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: #0d141d;
+  color: var(--text);
+  font: inherit;
+}
+
+.address input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: #0d141d;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.icon:hover {
+  color: var(--text);
+  border-color: #2b3a4d;
+}
+
+.meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.badge {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #16202c;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--warn);
+  box-shadow: 0 0 0 3px rgba(210, 153, 34, 0.15);
+}
+
+.dot.ready {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px rgba(63, 185, 80, 0.15);
+}
+
+.dot.error {
+  background: var(--bad);
+  box-shadow: 0 0 0 3px rgba(248, 81, 73, 0.15);
+}
+
+.stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #fff;
+  display: block;
+}
+
+.splash {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--bg);
+  text-align: center;
+  padding: 2rem;
+}
+
+.splash[hidden] {
+  display: none;
+}
+
+.splash-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.splash-note {
+  margin: 0;
+  color: var(--muted);
+  max-width: 40ch;
+}
+
+/* ------------------------------------------------------------- ad blocker */
+
+.blocker {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0d141d;
+}
+
+.blocker.disabled .levels {
+  opacity: 0.45;
+}
+
+.shield {
+  font-size: 15px;
+  line-height: 1;
+}
+
+.shield.off {
+  color: var(--muted);
+  filter: grayscale(1);
+}
+
+.levels {
+  display: flex;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+
+.levels .level {
+  border: 0;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.levels .level + .level {
+  border-left: 1px solid var(--line);
+}
+
+.levels .level.active {
+  background: #1f6feb;
+  color: #fff;
+}
+
+.levels .level:disabled {
+  cursor: default;
+}
+
+/* The bar can be hidden; the handle brings it back even when the frame is
+   blank, broken, or covered by a page that failed to load. `.bar` sets
+   display:flex, which beats the user-agent rule for [hidden], so hiding it
+   needs a rule of our own. */
+body.bar-hidden .bar,
+.bar[hidden] {
+  display: none;
+}
+
+body.bar-hidden .stage {
+  flex: 1;
+}
+
+.handle {
+  position: fixed;
+  top: 8px;
+  right: 10px;
+  z-index: 2147483000;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(17, 24, 35, 0.92);
+  color: var(--accent);
+  font: 600 12px/1 system-ui, sans-serif;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+.handle:hover {
+  background: #16202e;
+}

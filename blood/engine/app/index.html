@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{TARGET_TEXT}} — xsafe</title>
+    <link rel="stylesheet" href="{{BASE}}/{{SESSION}}/app/style.css" />
+    <link rel="icon" href="data:," />
+  </head>
+  <body>
+    <header class="bar">
+      <span class="brand">xsafe</span>
+      <form id="address-form" class="address" autocomplete="off">
+        <button type="button" id="back" class="icon" title="Back">&#8592;</button>
+        <button type="button" id="reload" class="icon" title="Reload">&#8635;</button>
+        <input id="address" name="address" spellcheck="false" placeholder="address or search" value="{{TARGET_TEXT}}" />
+      </form>
+      <div class="blocker" id="blocker">
+        <button type="button" id="blocker-toggle" class="icon shield" aria-pressed="true" title="Ad blocker: on">&#128737;</button>
+        <div class="levels" id="blocker-levels" role="group" aria-label="blocker level">
+          <button type="button" class="level active" data-level="standard">Standard</button>
+          <button type="button" class="level" data-level="aggressive">Aggressive</button>
+        </div>
+        <span class="badge" id="blocked-count" title="requests blocked in this session">0 blocked</span>
+        <button type="button" id="hide-bar" class="icon" title="Hide toolbar (Alt+Shift+X)">&#9650;</button>
+      </div>
+      <div class="meta">
+        <span class="badge" id="config-badge" title="egress config">{{CONFIG}}</span>
+        <span class="badge" id="session-badge" title="session">session {{SHORT}}</span>
+        <span class="dot" id="status" title="starting"></span>
+      </div>
+    </header>
+
+    <button type="button" id="show-bar" class="handle" hidden title="Show toolbar (Alt+Shift+X)">xsafe</button>
+
+    <main class="stage">
+      <iframe id="frame" title="proxied page"></iframe>
+      <div class="splash" id="splash">
+        <p class="splash-title">Starting the session</p>
+        <p class="splash-note" id="splash-note">registering the service worker and the transport</p>
+      </div>
+    </main>
+
+    <script>window.__XSAFE__ = {{BOOTSTRAP}};</script>
+    <script src="{{BASE}}/{{SESSION}}/uv/uv.bundle.js"></script>
+    <script src="{{BASE}}/{{SESSION}}/uv/uv.config.js"></script>
+    <script type="module" src="{{BASE}}/{{SESSION}}/app/launch.js"></script>
+  </body>
+</html>
