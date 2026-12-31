@@ -159,10 +159,14 @@ write. The escape harness is the thing that catches it if it ever fires.
 
 ## Observing a real page
 
-`node tests/rw/youtube-escape.mjs <url> --seconds N` loads any URL through the
-router in Chrome, samples the top document every three seconds, and records every
-main-frame navigation with the CDP initiator stack, so a page that leaves names
-the script that navigated.
+`node tests/rw/youtube-escape.mjs --url <url> --seconds N` loads any URL through
+the router in Chrome, samples the top document every three seconds, and records
+every main-frame navigation with the CDP initiator stack, so a page that leaves
+names the script that navigated. By default it starts its own router with the
+`direct` config on a free port and creates its own session; with
+`--base http://host:port --session <hash>` it uses a stack that is already
+running instead. `--chrome /path` picks the browser; it is otherwise looked for
+in the usual places.
 
 Run against `https://www.youtube.com/watch?v=jNQXAC9IVRw` from this machine
 (31 Dec 2026): the document stayed ours for the whole 22 s, the only navigation

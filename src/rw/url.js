@@ -29,10 +29,11 @@ export function encodeUrl(input) {
   }
   const scheme = url.protocol.slice(0, -1).toLowerCase();
   if (!PROXY_SCHEMES.has(scheme)) return null;
-  // No trailing slash for a bare origin: code that concatenates a host with a
-  // path (`host + "/submit/x"`) would otherwise get a double slash, which the
-  // site's own router answers with a 404.
-  const path = url.pathname === '/' ? '' : url.pathname;
+  // A bare origin keeps the slash the author wrote: `"https://host" + "/x"`
+  // must not become `//x`, and `"https://host/" + "x"` must not become
+  // `hostx`. The parsed URL cannot tell the two apart, so the raw string does.
+  const raw = String(input).split('#')[0].split('?')[0];
+  const path = url.pathname === '/' ? (raw.endsWith('/') ? '/' : '') : url.pathname;
   return `/${ROUTE}/${scheme}/${url.host}${path}${url.search}`;
 }
 

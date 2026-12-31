@@ -17,15 +17,71 @@ import net from 'node:net';
  * Run: node tests/rw/youtube-escape.mjs [targetUrl] [--seconds 30]
  */
 
-const target = process.argv[2] && !process.argv[2].startsWith('--') ? process.argv[2] : 'https://www.youtube.com/watch?v=jNQXAC9IVRw';
-const secondsArg = process.argv.indexOf('--seconds');
-const seconds = secondsArg === -1 ? 30 : Number(process.argv[secondsArg + 1]) || 30;
+function flag(name, fallback = '') {
+  const index = process.argv.indexOf(`--${name}`);
+  if (index === -1) return fallback;
+  const value = process.argv[index + 1];
+  return value && !value.startsWith('--') ? value : fallback;
+}
+
+const positional = process.argv.slice(2).filter((value, index, all) => !value.startsWith('--') && !String(all[index - 1] || '').startsWith('--'));
+const target = flag('url', positional[0] || 'https://www.youtube.com/watch?v=jNQXAC9IVRw');
+const seconds = Number(flag('seconds', '40')) || 40;
+const externalBase = flag('base', '').replace(/\/+$/, '');
+const externalSession = flag('session', '');
+const chromePath = flag('chrome', '');
+
+function findChrome() {
+  if (chromePath) return chromePath;
+  const candidates = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'];
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      /* try the next one */
+    }
+  }
+  return '';
+}
+
+let puppeteer;
+try {
+  ({ default: puppeteer } = await import('puppeteer-core'));
+} catch (error) {
+  console.error('puppeteer-core is missing. Run: npm install');
+  process.exit(2);
+}
+
+const chrome = findChrome();
+if (!chrome) {
+  console.error('No Chrome found. Pass one with --chrome /path/to/google-chrome');
+  process.exit(2);
+}
 
 const dataDir = '/tmp/xsafe-rw-youtube';
+let router = null;
+let port = 0;
+let hash = '';
+let ourPrefix = '';
+const routerLog = [];
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+if (externalBase) {
+  // Against a stack that is already running: no spawn, no session created.
+  if (!externalSession) {
+    console.error('--base needs --session <hash> (the session hash in the URL you already use).');
+    process.exit(2);
+  }
+  const base = new URL(externalBase);
+  port = Number(base.port || (base.protocol === 'https:' ? 443 : 80));
+  hash = externalSession;
+  ourPrefix = `${externalBase}/direct/${hash}/rw/`;
+} else {
 fs.rmSync(dataDir, { recursive: true, force: true });
 fs.mkdirSync(`${dataDir}-configs`, { recursive: true });
 
-const port = await new Promise((resolve) => {
+port = await new Promise((resolve) => {
   const probe = net.createServer();
   probe.listen(0, '127.0.0.1', () => {
     const { port: free } = probe.address();
@@ -33,7 +89,7 @@ const port = await new Promise((resolve) => {
   });
 });
 
-const router = spawn('node', ['src/index.js'], {
+router = spawn('node', ['src/index.js'], {
   cwd: new URL('../..', import.meta.url).pathname,
   env: {
     ...process.env,
@@ -44,11 +100,9 @@ const router = spawn('node', ['src/index.js'], {
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
-const routerLog = [];
 router.stdout.on('data', (chunk) => routerLog.push(chunk.toString()));
 router.stderr.on('data', (chunk) => routerLog.push(chunk.toString()));
 
-const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let up = false;
 for (let i = 0; i < 300; i += 1) {
   try {
@@ -75,14 +129,16 @@ const created = await fetch(`http://127.0.0.1:${port}/api/sessions`, {
   headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
   body: JSON.stringify({ config: 'direct' }),
 });
-const hash = (await created.json()).session.hash;
-const url = new URL(target);
-const startUrl = `http://127.0.0.1:${port}/direct/${hash}/rw/${url.protocol.slice(0, -1)}/${url.host}${url.pathname}${url.search}`;
-const ourPrefix = `http://127.0.0.1:${port}/direct/${hash}/rw/`;
+hash = (await created.json()).session.hash;
+ourPrefix = `http://127.0.0.1:${port}/direct/${hash}/rw/`;
+}
 
-const { default: puppeteer } = await import('puppeteer-core');
+const url = new URL(target);
+const originBase = externalBase || `http://127.0.0.1:${port}`;
+const startUrl = `${originBase}/direct/${hash}/rw/${url.protocol.slice(0, -1)}/${url.host}${url.pathname}${url.search}`;
+
 const browser = await puppeteer.launch({
-  executablePath: '/usr/bin/google-chrome',
+  executablePath: chrome,
   headless: true,
   args: ['--no-sandbox', '--disable-dev-shm-usage', '--mute-audio', '--autoplay-policy=no-user-gesture-required'],
 });
@@ -150,11 +206,22 @@ for (let elapsed = 0; elapsed < seconds; elapsed += 3) {
 
 await page.screenshot({ path: '/tmp/rw-youtube-escape.png' });
 await browser.close();
-router.kill();
+if (router) router.kill();
 
 const last = samples[samples.length - 1] || {};
 const stayed = samples.every((sample) => String(sample.url || '').startsWith(ourPrefix));
 const escapedAt = samples.find((sample) => !String(sample.url || '').startsWith(ourPrefix));
+
+// The two lines to look for, printed before the detail.
+console.log(`RESULT: ${stayed ? 'stayed' : 'ESCAPED'} (${Math.round((samples[samples.length - 1]?.at || 0) / 1000)}s observed)`);
+if (!stayed) console.log(`ESCAPED AT t+${Math.round((escapedAt?.at || 0) / 1000)}s -> ${escapedAt?.url || ''}`);
+for (const navigation of navigations) console.log(`NAVIGATION: t+${Math.round(navigation.at / 1000)}s ${navigation.url}`);
+for (const request of documentRequests) {
+  for (const frame of request.stack) console.log(`NAVIGATED BY: ${frame.fn} at ${frame.url}:${frame.line}:${frame.col}`);
+}
+console.log(`FINAL: title=${JSON.stringify(last.title || '')} elements=${last.elements ?? '?'} player=${last.player ?? '?'} videoReadyState=${last.videoReadyState ?? '?'}`);
+console.log(`SCREENSHOT: /tmp/rw-youtube-escape.png`);
+console.log('---');
 
 console.log(
   JSON.stringify(
