@@ -88,7 +88,10 @@ export function shimTag({ base, pageUrl, origin, cookies = '' }) {
   return (
     `<script src="${base}/rw/_xsafe/compose.js"></script>` +
     `<script>window.__xsafe=${JSON.stringify(config).replace(/</g, '\\u003c')};</script>` +
-    `<script src="${base}/rw/_xsafe/shim.js"></script>`
+    `<script src="${base}/rw/_xsafe/shim.js"></script>` +
+    // The toolbar the launcher shows above an iframe has no shell to live in
+    // here, so it is injected into the page and draws itself in a shadow root.
+    `<script src="${base}/rw/_xsafe/toolbar.js" defer></script>`
   );
 }
 

@@ -130,6 +130,18 @@ export function composerHandler(req, res) {
   }
 }
 
+/** Serve the toolbar injected into rewritten pages. */
+export function toolbarHandler(req, res) {
+  try {
+    const code = fs.readFileSync(path.join(publicDir, 'rw', 'toolbar.js'), 'utf8');
+    res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+    res.end(code);
+  } catch (err) {
+    res.writeHead(500, { 'content-type': 'text/plain' });
+    res.end(`toolbar missing: ${err.message}`);
+  }
+}
+
 /** Serve the in-page shim. Read per request so an edit needs no restart. */
 export function shimHandler(req, res) {
   try {

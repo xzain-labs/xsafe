@@ -1,6 +1,6 @@
 import { proxyRequest, sendError } from './proxy.js';
 import { parseProxyPath, targetUrl } from './url.js';
-import { shimHandler, composerHandler } from './ws.js';
+import { shimHandler, composerHandler, toolbarHandler } from './ws.js';
 
 /**
  * Where the server-side engine plugs into a worker.
@@ -42,6 +42,7 @@ export function mountRewriteRoutes(app, { base, store, log = () => {}, blocklist
 
     if (rest.startsWith('/_xsafe/shim.js')) return shimHandler(req, res);
     if (rest.startsWith('/_xsafe/compose.js')) return composerHandler(req, res);
+    if (rest.startsWith('/_xsafe/toolbar.js')) return toolbarHandler(req, res);
 
     if (rest.startsWith('/_xsafe/open')) {
       const url = new URL(req.originalUrl, 'http://xsafe.internal').searchParams.get('url') || '';

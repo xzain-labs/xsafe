@@ -90,6 +90,10 @@
       return input;
     }
     if (url.origin !== selfOrigin) return url.href;
+    // Our own session endpoints (/_blocker, /_cookies, /_history) are not site
+    // paths: they belong to the app that serves them and must go through as
+    // written, or the toolbar's blocker call turns into a request for the site.
+    if (url.pathname.indexOf(base + '/') === 0) return url.href;
     if (url.pathname.indexOf(route) !== 0) {
       // A root-relative URL on the site's own origin.
       return new URL(url.pathname + url.search + url.hash, targetUrl()).href;
