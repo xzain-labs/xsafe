@@ -38,6 +38,38 @@ const HOP_BY_HOP = new Set([
   'expect',
 ]);
 
+/**
+ * The policy every proxied document is served with.
+ *
+ * The proxy is the only way out of a rewritten page: every request the page
+ * makes has to be a path we serve, so 'self' is exactly the set of URLs that
+ * can work. Anything else is refused by the browser, whichever DOM API
+ * produced it - setAttribute, innerHTML, a form's submit(), a CSS url() - so
+ * the guarantee does not depend on the in-page shim noticing the request.
+ *
+ * Loosened deliberately, and why:
+ *   'unsafe-inline'  pages ship inline <script>, <style> and style attributes;
+ *   'unsafe-eval'    pages use eval, new Function and string timers;
+ *   data: / blob:    inline images, fonts, media and blob-backed workers.
+ * No host names and no wildcards: a URL that is not ours cannot be reached.
+ */
+const DOCUMENT_CSP = [
+  "default-src 'self' data: blob:",
+  "script-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:",
+  "style-src 'self' 'unsafe-inline' data:",
+  "img-src 'self' data: blob:",
+  "font-src 'self' data:",
+  "media-src 'self' data: blob:",
+  "connect-src 'self'",
+  "frame-src 'self' data: blob:",
+  "worker-src 'self' blob:",
+  "child-src 'self' blob:",
+  "manifest-src 'self'",
+  "object-src 'self' data:",
+  "form-action 'self'",
+  "base-uri 'self'",
+].join('; ');
+
 // Headers that would either break our origin or leak the site's policy onto it.
 const DROP_RESPONSE = [
   'content-security-policy',
@@ -491,6 +523,9 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
   // with no referer, so the router cannot tell whose request it is. This cookie
   // is that answer: it names the session, and the router's fallback reads it.
   if (isHtml) {
+    // The site's own policy is dropped above; ours is the one that has to hold,
+    // and it has to hold on every document we serve.
+    outHeaders['content-security-policy'] = DOCUMENT_CSP;
     const configId = String(base || '').replace(/^\//, '').split('/')[0];
     if (configId) {
       outHeaders['set-cookie'] = [

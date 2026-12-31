@@ -121,8 +121,10 @@ function escapePages(origin) {
 }
 
 export async function startOrigin() {
+  const hits = [];
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://origin.test');
+    hits.push(`${req.method} ${url.pathname}`);
     const origin = `http://${req.headers.host}`;
     const send = (status, headers, body) => {
       res.writeHead(status, headers);
@@ -324,6 +326,9 @@ tick();
     },
     get mediaHits() {
       return mediaHits;
+    },
+    get hits() {
+      return hits;
     },
     close: () =>
       new Promise((resolve) => {

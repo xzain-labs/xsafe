@@ -142,7 +142,13 @@ check('suffix range returns the last bytes', () => assert.equal(suffixBytes.leng
 // ---- milestone 4: headers that would block us ---------------------------
 
 const cspPage = await get(`${site}/csp.html`);
-check('csp header is dropped', () => assert.equal(cspPage.headers.get('content-security-policy'), null));
+check("the site's csp is replaced by ours", () => {
+  const served = cspPage.headers.get('content-security-policy') || '';
+  assert.notEqual(served, null);
+  // The fixture's own policy would have named a foreign host; ours names none.
+  assert.doesNotMatch(served, /example\.test|https:\/\//, `a site directive survived: ${served}`);
+  assert.match(served, /default-src 'self'/);
+});
 check('x-frame-options is dropped', () => assert.equal(cspPage.headers.get('x-frame-options'), null));
 check('coop is dropped', () => assert.equal(cspPage.headers.get('cross-origin-opener-policy'), null));
 check('coep is dropped', () => assert.equal(cspPage.headers.get('cross-origin-embedder-policy'), null));
@@ -302,9 +308,14 @@ try {
   });
   const errors = [];
   const requests = [];
+  const failures = [];
   page.on('pageerror', (err) => errors.push(String(err)));
   page.on('request', (req) => requests.push(req.url()));
-  page.on('requestfailed', (req) => errors.push(`failed ${req.url()} ${req.failure()?.errorText}`));
+  page.on('requestfailed', (req) => {
+    const line = `failed ${req.url()} ${req.failure()?.errorText}`;
+    failures.push(line);
+    errors.push(line);
+  });
   await page.goto(pageUrl, { waitUntil: 'networkidle2', timeout: 30000 });
   await page.waitForFunction(
     () =>
@@ -430,7 +441,38 @@ try {
     return { prevented };
   });
 
-  browserReport.strayRequests = requests.filter((url) => url.startsWith(origin.origin + '/'));
+  // Paths the shim never sees: setAttribute, innerHTML and form.submit() go
+  // straight to the browser's loader. Only the served CSP can stop these.
+  browserReport.cspBypass = await page.evaluate(async (target) => {
+    const violations = [];
+    document.addEventListener('securitypolicyviolation', (event) => {
+      violations.push(`${event.violatedDirective} ${event.blockedURI}`);
+    });
+    const image = document.createElement('img');
+    image.setAttribute('src', target + '/leak-csp-setattr.png');
+    document.body.appendChild(image);
+    const holder = document.createElement('div');
+    holder.innerHTML = `<img src="${target}/leak-csp-innerhtml.png">`;
+    document.body.appendChild(holder);
+    const script = document.createElement('script');
+    script.setAttribute('src', target + '/leak-csp-script.js');
+    document.body.appendChild(script);
+    const form = document.createElement('form');
+    form.setAttribute('action', target + '/leak-csp-form');
+    form.setAttribute('method', 'POST');
+    document.body.appendChild(form);
+    form.submit();
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    return { violations, stillHere: location.href };
+  }, origin.origin);
+
+  // The /leak- URLs are the CSP probe's deliberate attempts; they are checked
+  // on their own, against what the origin actually received.
+  browserReport.strayRequests = requests.filter(
+    (url) => url.startsWith(origin.origin + '/') && !url.includes('/leak-csp-'),
+  );
+  browserReport.leakHits = origin.hits.filter((hit) => hit.includes('/leak-csp-'));
+  browserReport.leakFailures = failures.filter((line) => line.includes('/leak-csp-'));
 
   browserReport.streamUpload = await page.evaluate(async (target) => {
     const chunks = [new TextEncoder().encode('stream-'), new TextEncoder().encode('body')];
@@ -463,7 +505,9 @@ try {
     }
   }, pageUrl);
 
-  browserReport.errors = errors;
+  // The CSP probe below asks the browser for things it must refuse, so its
+  // failures are recorded apart from the page's own errors.
+  browserReport.errors = errors.filter((line) => !line.includes('/leak-csp-'));
   browserReport.requests = requests;
   await page.screenshot({ path: '/tmp/rw-browser.png', fullPage: false });
 
@@ -564,7 +608,30 @@ check('browser: nothing reaches the network outside the proxy', () => {
   assert.ok(calls.length > 0, 'the native call recorder saw nothing, so it proves nothing');
   const strays = calls.filter((url) => typeof url === 'string' && url.startsWith(origin.origin + '/'));
   assert.deepEqual(strays, [], `requests went straight to the target origin: ${JSON.stringify(strays)}`);
-  assert.deepEqual(browserReport.strayRequests || [], [], 'a request reached the target origin directly');
+  assert.deepEqual(browserReport.strayRequests || [], [], `requests reached the target origin directly: ${JSON.stringify(browserReport.strayRequests)}`);
+});
+
+check('browser: a proxied document carries our own CSP', () => {
+  const csp = pageResponse.headers.get('content-security-policy') || '';
+  assert.match(csp, /default-src 'self'/, `no default-src in ${JSON.stringify(csp)}`);
+  assert.match(csp, /connect-src 'self'/);
+  assert.match(csp, /form-action 'self'/);
+  assert.match(csp, /base-uri 'self'/);
+  assert.doesNotMatch(csp, /\*/, 'the policy has a wildcard');
+});
+
+check('browser: the CSP stops requests the shim never sees', () => {
+  const report = browserReport.cspBypass || {};
+  const violations = (report.violations || []).join(' | ');
+  assert.match(violations, /img-src/, `no img-src violation: ${violations}`);
+  assert.match(violations, /script-src/, `no script-src violation: ${violations}`);
+  assert.match(violations, /form-action/, `no form-action violation: ${violations}`);
+  assert.ok(String(report.stillHere || '').startsWith(base), `the page left the proxy: ${report.stillHere}`);
+  // The browser listed them as attempted and refused, and the origin never saw
+  // one: the refusal happened before the network, which is the whole point.
+  const attempted = browserReport.leakFailures || [];
+  assert.ok(attempted.length >= 3, `the probe did not attempt anything: ${JSON.stringify(attempted)}`);
+  assert.deepEqual(browserReport.leakHits || [], [], `the target origin was reached: ${JSON.stringify(browserReport.leakHits)}`);
 });
 
 check('browser: a property write cannot smuggle a target URL past the check', () => {
