@@ -277,6 +277,29 @@ const browserReport = {};
 try {
   const page = await browser.newPage();
   await page.setViewport({ width: 900, height: 700 });
+  // Record what reaches the browser's own networking layer, so a request that
+  // skipped the proxy is visible even when it succeeds.
+  await page.evaluateOnNewDocument(() => {
+    const native = window.fetch.bind(window);
+    window.__nativeCalls = [];
+    window.fetch = function (input, init) {
+      try {
+        window.__nativeCalls.push(typeof input === 'string' ? input : (input && input.url) || String(input));
+      } catch (error) {
+        /* ignore */
+      }
+      return native(input, init);
+    };
+    const open = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      try {
+        window.__nativeCalls.push(String(url));
+      } catch (error) {
+        /* ignore */
+      }
+      return open.apply(this, arguments);
+    };
+  });
   const errors = [];
   const requests = [];
   page.on('pageerror', (err) => errors.push(String(err)));
@@ -335,6 +358,95 @@ try {
       pressedAfterClick: shield ? shield.getAttribute('aria-pressed') : null,
     };
   });
+
+  browserReport.streamUploadOver = await page.evaluate(async (target) => {
+    const chunk = new Uint8Array(1024 * 1024);
+    const stream = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < 8; i += 1) controller.enqueue(chunk);
+        controller.enqueue(new Uint8Array(1));
+        controller.close();
+      },
+    });
+    try {
+      const response = await fetch(target + '/api/echo', { method: 'POST', body: stream, duplex: 'half' });
+      return { rejected: false, status: response.status };
+    } catch (error) {
+      return { rejected: true, message: String(error) };
+    }
+  }, origin.origin);
+
+  browserReport.streamUploadError = await page.evaluate(async (target) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.error(new Error('boom'));
+      },
+    });
+    try {
+      const response = await fetch(target + '/api/echo', { method: 'POST', body: stream, duplex: 'half' });
+      return { rejected: false, status: response.status };
+    } catch (error) {
+      return { rejected: true, message: String(error) };
+    }
+  }, origin.origin);
+
+  browserReport.nativeCalls = await page.evaluate(() => window.__nativeCalls || []);
+
+  // Property-driven requests: an object whose toString() yields a URL is a URL
+  // in disguise, and the native setter would fetch it directly.
+  browserReport.propertyWrites = await page.evaluate((target) => {
+    const out = {};
+    const img = document.createElement('img');
+    document.body.appendChild(img);
+    img.src = { toString: () => target + '/leak-property.png' };
+    out.objectSrc = img.getAttribute('src') || '';
+    img.src = 'ftp://127.0.0.1:1/leak-ftp.png';
+    out.ftpSrc = img.getAttribute('src') || '';
+    const anchor = document.createElement('a');
+    anchor.href = { toString: () => target + '/leak-anchor' };
+    out.objectHref = anchor.getAttribute('href') || '';
+    return out;
+  }, origin.origin);
+
+  // A submit whose action cannot be routed must not post natively.
+  browserReport.submitGuard = await page.evaluate(() => {
+    const form = document.createElement('form');
+    form.setAttribute('action', 'ftp://127.0.0.1:1/leak-submit');
+    document.body.appendChild(form);
+    let prevented = null;
+    document.addEventListener('submit', (event) => { prevented = event.defaultPrevented; }, true);
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    return { prevented };
+  });
+
+  // A click on a target we cannot compose must not be followed.
+  browserReport.clickGuard = await page.evaluate(() => {
+    const anchor = document.createElement('a');
+    anchor.setAttribute('href', 'ftp://127.0.0.1:1/leak-click');
+    document.body.appendChild(anchor);
+    let prevented = null;
+    document.addEventListener('click', (event) => { prevented = event.defaultPrevented; }, true);
+    anchor.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    return { prevented };
+  });
+
+  browserReport.strayRequests = requests.filter((url) => url.startsWith(origin.origin + '/'));
+
+  browserReport.streamUpload = await page.evaluate(async (target) => {
+    const chunks = [new TextEncoder().encode('stream-'), new TextEncoder().encode('body')];
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    try {
+      const response = await fetch(target + '/api/echo', { method: 'POST', body: stream, duplex: 'half' });
+      return { status: response.status, echo: await response.json() };
+    } catch (error) {
+      return { status: 0, error: String(error) };
+    }
+  }, origin.origin);
 
   browserReport.frameToolbar = await page.evaluate(async (url) => {
     const frame = document.createElement('iframe');
@@ -433,6 +545,47 @@ check('browser: the toolbar ad-block control changes the stored blocker state', 
   assert.equal(toolbar.enabledBefore, true, JSON.stringify(toolbar));
   assert.equal(toolbar.enabledAfter, false, JSON.stringify(toolbar));
   assert.equal(toolbar.pressedAfterClick, 'false');
+});
+
+check('browser: an oversized stream upload is refused instead of sent', () => {
+  const over = browserReport.streamUploadOver || {};
+  assert.equal(over.rejected, true, `oversized upload was not refused: ${JSON.stringify(over)}`);
+  assert.match(String(over.message || ''), /xsafe: this upload is larger/, `unexpected error: ${over.message}`);
+});
+
+check('browser: a stream upload that cannot be read is refused', () => {
+  const broken = browserReport.streamUploadError || {};
+  assert.equal(broken.rejected, true, `unreadable upload was not refused: ${JSON.stringify(broken)}`);
+  assert.match(String(broken.message || ''), /xsafe: this upload body could not be read/, `unexpected error: ${broken.message}`);
+});
+
+check('browser: nothing reaches the network outside the proxy', () => {
+  const calls = browserReport.nativeCalls || [];
+  assert.ok(calls.length > 0, 'the native call recorder saw nothing, so it proves nothing');
+  const strays = calls.filter((url) => typeof url === 'string' && url.startsWith(origin.origin + '/'));
+  assert.deepEqual(strays, [], `requests went straight to the target origin: ${JSON.stringify(strays)}`);
+  assert.deepEqual(browserReport.strayRequests || [], [], 'a request reached the target origin directly');
+});
+
+check('browser: a property write cannot smuggle a target URL past the check', () => {
+  const writes = browserReport.propertyWrites || {};
+  assert.ok(writes.objectSrc, 'the image src was not set at all');
+  assert.ok(writes.objectSrc.startsWith(base), `image src left the proxy: ${writes.objectSrc}`);
+  assert.ok(writes.objectHref.startsWith(base), `anchor href left the proxy: ${writes.objectHref}`);
+  assert.ok(!String(writes.ftpSrc).startsWith('ftp:'), `an unroutable src was written anyway: ${writes.ftpSrc}`);
+  assert.ok(!String(writes.ftpSrc).startsWith(origin.origin), `the src still points at the site: ${writes.ftpSrc}`);
+});
+
+check('browser: an unroutable submit is prevented', () =>
+  assert.equal(browserReport.submitGuard?.prevented, true, 'the submit was not prevented, so it would post natively'));
+
+check('browser: a click on an unroutable target is prevented', () =>
+  assert.equal(browserReport.clickGuard?.prevented, true, 'the click was not prevented, so the browser would follow it'));
+
+check('browser: an upload whose body is a stream reaches the origin', () => {
+  const upload = browserReport.streamUpload || {};
+  assert.equal(upload.status, 200, `stream upload failed: ${upload.error || upload.status}`);
+  assert.equal(upload.echo?.body, 'stream-body');
 });
 
 check('browser: a frame does not get a toolbar', () => assert.equal(browserReport.frameToolbar, false));

@@ -114,6 +114,41 @@
     return proxied.replace(/^http/, 'ws');
   }
 
+  /**
+   * A URL that lives in our own proxy space. Everything the page asks for has
+   * to end up here; a request that does not is one that leaves the proxy, so it
+   * is refused rather than sent.
+   */
+  function isProxySpace(value) {
+    if (typeof value !== 'string' || !value) return false;
+    if (value.indexOf(selfOrigin + route) === 0) return true;
+    if (value.indexOf(selfOrigin + base + '/') === 0) return true;
+    return false;
+  }
+
+  /** Schemes the browser answers itself: they never touch the network. */
+  function isLocalScheme(value) {
+    return typeof value === 'string' && /^(?:data|blob|about|javascript|mailto|tel|sms):/i.test(value);
+  }
+
+  /**
+   * The URL a page-supplied request should actually use, or null when it cannot
+   * be routed. A null here means the request fails; it never means the original
+   * target goes out unproxied.
+   */
+  function routed(value) {
+    var proxied;
+    try {
+      proxied = toProxy(value);
+    } catch (error) {
+      return null;
+    }
+    if (typeof proxied !== 'string' || !proxied) return null;
+    if (isLocalScheme(proxied)) return proxied;
+    if (isProxySpace(proxied)) return proxied;
+    return null;
+  }
+
   var xsafe = {
     base: base,
     route: route,
@@ -128,18 +163,92 @@
 
   if (window.fetch) {
     var realFetch = window.fetch.bind(window);
+    var streamBodyLimit = 8 * 1024 * 1024;
+
+    function refuse(message) {
+      return Promise.reject(new TypeError('xsafe: ' + message));
+    }
+
+    function isStreamBody(value) {
+      return typeof ReadableStream !== 'undefined' && value instanceof ReadableStream;
+    }
+
+    // Nothing below ever hands the native fetch a target URL. A request we
+    // cannot route is rejected; it is never sent around the proxy.
     window.fetch = function (input, init) {
+      var request = null;
+      var source = input;
       try {
         if (typeof Request !== 'undefined' && input instanceof Request) {
-          var rewritten = toProxy(input.url);
-          if (rewritten !== input.url) input = new Request(rewritten, input);
-        } else {
-          input = toProxy(input);
+          request = input;
+          source = request.url;
         }
       } catch (error) {
-        /* fall through with the original */
+        return refuse('this request cannot be read');
       }
-      return realFetch(input, init);
+
+      var url = routed(source);
+      if (!url) return refuse('this request cannot be routed through the proxy');
+
+      var stream = null;
+      try {
+        if (init && isStreamBody(init.body)) stream = init.body;
+        else if (request && request.duplex === 'half' && request.body) stream = request.body;
+      } catch (error) {
+        stream = null;
+      }
+
+      if (!stream) {
+        if (!request) return realFetch(url, init);
+        try {
+          return realFetch(url === request.url ? request : new Request(url, request));
+        } catch (error) {
+          return refuse('this request cannot be replayed through the proxy');
+        }
+      }
+
+      // A body that is a ReadableStream carries the Fetch spec's
+      // use-CORS-preflight flag, and Chrome only sends such a request over
+      // HTTP/2: against an HTTP/1.1 origin it fails inside the browser with
+      // ERR_ALPN_NEGOTIATION_FAILED and nothing reaches the network. Reading
+      // the stream into a buffer drops the flag, so the upload goes out.
+      return new Response(stream).arrayBuffer().then(
+        function (buffer) {
+          if (buffer.byteLength > streamBodyLimit) {
+            throw new TypeError(
+              'xsafe: this upload is larger than ' + streamBodyLimit + ' bytes and cannot be sent through the proxy',
+            );
+          }
+          var options = { body: buffer };
+          try {
+            if (request) {
+              options.method = request.method;
+              options.headers = request.headers;
+              options.credentials = request.credentials;
+              options.cache = request.cache;
+              options.redirect = request.redirect;
+              options.referrerPolicy = request.referrerPolicy;
+              options.integrity = request.integrity;
+              options.keepalive = request.keepalive;
+              options.signal = request.signal;
+              if (request.mode !== 'navigate') options.mode = request.mode;
+              if (request.referrer && request.referrer !== 'about:client') options.referrer = request.referrer;
+            } else if (init) {
+              for (var key in init) {
+                if (Object.prototype.hasOwnProperty.call(init, key) && key !== 'body' && key !== 'duplex') {
+                  options[key] = init[key];
+                }
+              }
+            }
+          } catch (error) {
+            throw new TypeError('xsafe: this upload cannot be replayed through the proxy');
+          }
+          return realFetch(url, options);
+        },
+        function () {
+          throw new TypeError('xsafe: this upload body could not be read');
+        },
+      );
     };
   }
 
@@ -147,11 +256,9 @@
     var realOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url) {
       var args = Array.prototype.slice.call(arguments);
-      try {
-        args[1] = toProxy(url);
-      } catch (error) {
-        /* original */
-      }
+      var target = routed(url);
+      if (!target) throw new TypeError('xsafe: this request cannot be routed through the proxy');
+      args[1] = target;
       return realOpen.apply(this, args);
     };
   }
@@ -159,7 +266,11 @@
   if (window.WebSocket) {
     var RealWebSocket = window.WebSocket;
     var ProxiedWebSocket = function (url, protocols) {
-      var target = wsUrl(url);
+      var target = routed(url);
+      if (!target || !isProxySpace(target)) {
+        throw new TypeError('xsafe: this socket cannot be routed through the proxy');
+      }
+      target = target.replace(/^http/, 'ws');
       if (protocols === undefined) return new RealWebSocket(target);
       return new RealWebSocket(target, protocols);
     };
@@ -173,7 +284,11 @@
   if (window.EventSource) {
     var RealEventSource = window.EventSource;
     window.EventSource = function (url, options) {
-      return new RealEventSource(toProxy(url), options);
+      var target = routed(url);
+      if (!target || !isProxySpace(target)) {
+        throw new TypeError('xsafe: this event stream cannot be routed through the proxy');
+      }
+      return new RealEventSource(target, options);
     };
     window.EventSource.prototype = RealEventSource.prototype;
   }
@@ -182,7 +297,11 @@
     var Real = window[name];
     if (!Real) return;
     window[name] = function (url, options) {
-      return new Real(toProxy(url), options);
+      var target = routed(url);
+      if (!target || !isProxySpace(target)) {
+        throw new TypeError('xsafe: this worker cannot be routed through the proxy');
+      }
+      return new Real(target, options);
     };
     window[name].prototype = Real.prototype;
   });
@@ -190,7 +309,9 @@
   if (navigator.sendBeacon) {
     var realBeacon = navigator.sendBeacon.bind(navigator);
     navigator.sendBeacon = function (url, data) {
-      return realBeacon(toProxy(url), data);
+      var target = routed(url);
+      if (!target || !isProxySpace(target)) return false;
+      return realBeacon(target, data);
     };
   }
 
@@ -198,7 +319,13 @@
     var realOpenWindow = window.open;
     window.open = function (url) {
       var args = Array.prototype.slice.call(arguments);
-      if (url) args[0] = toProxy(url);
+      if (url) {
+        var target = routed(url);
+        // A window we cannot route would load the site straight from the
+        // browser; opening nothing is the safe answer.
+        if (!target || !isProxySpace(target)) return null;
+        args[0] = target;
+      }
       return realOpenWindow.apply(window, args);
     };
   }
@@ -306,12 +433,25 @@
         enumerable: descriptor.enumerable,
         get: descriptor.get,
         set: function (value) {
+          var text = '';
           try {
-            if (typeof value === 'string' && value) value = toProxy(value);
+            // The native setter coerces with String(), so an object with a
+            // toString() is a URL in disguise: route what it actually yields.
+            text = value === null || value === undefined ? '' : String(value);
           } catch (error) {
-            /* original */
+            return undefined;
           }
-          return descriptor.set.call(this, value);
+          if (!text) return descriptor.set.call(this, value);
+          var proxied = null;
+          try {
+            proxied = routed(text);
+          } catch (error) {
+            proxied = null;
+          }
+          // A write we cannot route is dropped: the property keeps the value it
+          // had, rather than pointing the browser at the site.
+          if (!proxied) return undefined;
+          return descriptor.set.call(this, proxied);
         },
       });
     } catch (error) {
@@ -346,17 +486,27 @@
       if (!node || node.tagName !== 'A') return;
       var href = node.getAttribute('href');
       if (!href || /^(?:javascript|mailto|tel|sms|data|blob|about):/i.test(href)) return;
-      var proxied;
+      var proxied = null;
       try {
         // A path-only URL of ours resolves against the site if it is handed to
         // new URL with the page as the base, so settle it against our origin.
-        var absolute = href.indexOf(route) === 0 ? selfOrigin + href : href;
-        proxied = toProxy(new URL(absolute, targetUrl()).href);
+        var text = String(href);
+        var absolute = text.indexOf(route) === 0 ? selfOrigin + text : text;
+        proxied = routed(new URL(absolute, targetUrl()).href);
       } catch (error) {
+        proxied = null;
+      }
+      // A target we cannot compose would be followed natively, out of the
+      // proxy; stop the click instead.
+      if (!proxied) {
+        event.preventDefault();
         return;
       }
-      if (typeof proxied !== 'string' || proxied === node.href) return;
-      if (proxied.indexOf(selfOrigin + route) !== 0) return;
+      if (proxied === node.href) return;
+      if (proxied.indexOf(selfOrigin + route) !== 0) {
+        event.preventDefault();
+        return;
+      }
       event.preventDefault();
       if (node.target === '_blank') {
         window.open(proxied);
@@ -372,12 +522,23 @@
     function (event) {
       var form = event.target;
       if (!form || !form.action) return;
+      var proxied = null;
       try {
-        var proxied = toProxy(form.action);
-        if (proxied !== form.action) form.action = proxied;
+        proxied = routed(String(form.action));
       } catch (error) {
-        /* the rewritten attribute is still correct */
+        proxied = null;
       }
+      if (!proxied) {
+        // A submission we cannot route would post straight to the site.
+        event.preventDefault();
+        return;
+      }
+      if (isLocalScheme(proxied)) return;
+      if (!isProxySpace(proxied)) {
+        event.preventDefault();
+        return;
+      }
+      if (proxied !== form.action) form.action = proxied;
     },
     true,
   );
@@ -572,6 +733,15 @@
 
   // ---- location ----------------------------------------------------------
 
+  function navigateTo(value, replace) {
+    var target = routed(value);
+    // A write we cannot serve would take the tab to the site itself; leaving
+    // the page where it is beats leaving the proxy.
+    if (!target) return;
+    if (replace) location.replace(target);
+    else location.href = target;
+  }
+
   function locationProxy() {
     var target = new URL(targetUrl());
     return {
@@ -584,19 +754,19 @@
         return location.href;
       },
       set href(value) {
-        location.href = toProxy(value);
+        navigateTo(value, false);
       },
       get pathname() {
         return target.pathname;
       },
       set pathname(value) {
-        location.href = toProxy(new URL(value, targetUrl()).href);
+        navigateTo(new URL(value, targetUrl()).href, false);
       },
       get search() {
         return target.search;
       },
       set search(value) {
-        location.href = toProxy(new URL(target.pathname + value, targetUrl()).href);
+        navigateTo(new URL(target.pathname + value, targetUrl()).href, false);
       },
       get hash() {
         return location.hash;
@@ -605,10 +775,10 @@
         location.hash = value;
       },
       assign: function (value) {
-        location.assign(toProxy(value));
+        navigateTo(value, false);
       },
       replace: function (value) {
-        location.replace(toProxy(value));
+        navigateTo(value, true);
       },
       reload: function () {
         location.reload();
