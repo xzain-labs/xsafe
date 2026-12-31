@@ -17,7 +17,9 @@
   var config = parts[0] || '';
   var session = parts[parts.length - 1] || '';
   if (!config || !session) return;
-  var endpoint = base + '/_blocker';
+  // Absolute, not relative: a relative path resolves against the page's own
+  // proxied URL and lands inside the site's path, where nothing serves it.
+  var endpoint = location.origin + base + '/_blocker';
   var HIDDEN_KEY = 'xsafe-bar-hidden';
 
   function pretty(url) {
