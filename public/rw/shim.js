@@ -336,22 +336,6 @@
     /* not configurable: the server-side rewriting still applies */
   }
 
-  // document.URL and document.documentURI must agree with what location.href
-  // says, or a page that compares them decides it is somewhere else and
-  // navigates itself to the canonical absolute URL.
-  ['URL', 'documentURI'].forEach(function (name) {
-    try {
-      Object.defineProperty(Document.prototype, name, {
-        configurable: true,
-        get: function () {
-          return targetUrl();
-        },
-      });
-    } catch (error) {
-      /* not configurable in this engine */
-    }
-  });
-
   // ---- document.cookie ---------------------------------------------------
 
   var cookieCache = Array.isArray(cfg.cookies) ? cfg.cookies : [];
@@ -481,7 +465,12 @@
     var target = new URL(targetUrl());
     return {
       get href() {
-        return targetUrl();
+        // The document's real URL, not the site's. A page that compares
+        // location.href with top.location.href or document.URL must get the same
+        // answer from all three, or it decides it is embedded somewhere it should
+        // not be and navigates the top frame to its canonical URL. Writes still
+        // go through the setter below.
+        return location.href;
       },
       set href(value) {
         location.href = toProxy(value);
@@ -514,7 +503,7 @@
         location.reload();
       },
       toString: function () {
-        return targetUrl();
+        return location.href;
       },
     };
   }

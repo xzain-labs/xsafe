@@ -82,10 +82,13 @@ const cases = [
   ['pushstate-absolute', 'history.pushState with an absolute URL'],
   ['window-location-href', 'window.location.href = absolute'],
   ['location-bare', 'a bare location = absolute assignment'],
+  ['surface-consistency', 'a page that navigates to its canonical URL when the URL surfaces disagree'],
+  ['canonical-link', 'a page that navigates to its canonical link when it differs from location.href'],
 ];
 
 const report = [];
 for (const [name] of cases) {
+  process.stdout.write(`  ... ${name}\n`);
   const outcome = await attempt(name, null);
   report.push(outcome);
   console.log(`  ${outcome.stayed ? 'stayed' : 'LEFT  '} ${name} -> ${outcome.url.slice(0, 100)}`);

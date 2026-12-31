@@ -137,6 +137,18 @@ the top document's URL to still be ours afterwards: absolute anchor, `target=_to
 `location.assign`, `location.replace`, `location.href`, `history.pushState`,
 `window.location.href`, and a bare `location =` assignment. All thirteen stay.
 
+The URL surfaces have to agree with each other, and that is not obvious: the
+document's real URL is ours, while `location.hostname`, `location.pathname` and
+`document.domain` report the site's. A page that compares two *full* URLs —
+`location.href` against `top.location.href`, or against `document.URL` — decides
+it is somewhere it should not be and navigates the top frame to its canonical
+absolute URL. So every full-URL surface reports the document's real URL
+(`location.href`, `document.URL`, `document.documentURI`, `String(location)`),
+and every component surface reports the site's. Writes still go through the
+shim, so `location.href = …` is proxied. `tests/rw/escape.mjs` has a page that
+navigates away the moment any of those disagree, and one that navigates to its
+`<link rel=canonical>` when it differs.
+
 What makes that hold:
 
 - the server rewrites every URL attribute, so anchors and forms are ours before

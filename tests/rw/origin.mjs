@@ -97,6 +97,22 @@ function escapePages(origin) {
     'pushstate-absolute': wrap('pushstate-absolute', `history.pushState({},'',${JSON.stringify(away)});`),
     'window-location-href': wrap('window-location-href', `window.location.href=${JSON.stringify(away)};`),
     'location-bare': wrap('location-bare', `location=${JSON.stringify(away)};`),
+    // A page that decides it is somewhere it should not be and navigates to its
+    // canonical URL: the exact shape of a player that finds itself rewritten.
+    'surface-consistency': wrap(
+      'surface-consistency',
+      `var agree = top.location.href === location.href
+        && document.URL === location.href
+        && document.documentURI === location.href
+        && String(location) === location.href;
+       if (!agree) { location.replace(${JSON.stringify(away)}); }`,
+    ),
+    'canonical-link': wrap(
+      'canonical-link',
+      `var link = document.querySelector('link[rel=canonical]');
+       if (link && link.href !== location.href) { location.replace(link.href); }`,
+      `<link rel="canonical" href="${away}">`,
+    ),
   };
 }
 
