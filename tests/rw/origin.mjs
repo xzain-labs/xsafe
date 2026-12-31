@@ -231,6 +231,20 @@ export async function startOrigin() {
       if (pages[name]) return send(200, { 'content-type': 'text/html; charset=utf-8' }, pages[name]);
       return send(404, { 'content-type': 'text/plain' }, 'no such escape page');
     }
+    if (url.pathname === '/frame-writer') {
+      // The escape that gets past every wrapper in the top document: a frame
+      // with its own History object writes the top document's URL natively.
+      return send(200, { 'content-type': 'text/html; charset=utf-8' }, `<!doctype html><title>frame writer</title>
+<body><h1>frame writer</h1><div id="out">pending</div>
+<script>
+var frame = document.createElement('iframe');
+frame.id = 'blank';
+document.body.appendChild(frame);
+try {
+  frame.contentWindow.eval("History.prototype.replaceState.call(parent.history, null, '', '/watch?v=frame'); parent.document.getElementById('out').textContent = 'frame wrote';");
+} catch (e) { document.getElementById('out').textContent = 'frame error ' + e; }
+</script></body>`);
+    }
     if (url.pathname === '/watch') {
       // A page that writes a pretty path of its own onto our origin, the way a
       // real watch page does. The address bar must stay on a URL the engine can

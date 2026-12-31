@@ -250,6 +250,33 @@
     }
   });
 
+  // A frame with its own History object can move this document's URL with a
+  // native call that never touches a wrapper in this realm:
+  // History.prototype.replaceState.call(top.history, null, '', '/watch?v=…')
+  // from an about:blank frame lands the bar on a site path of ours. Nothing in
+  // this document can prevent that write, so the address is repaired after the
+  // fact, and the drifted path is treated as a path of the site: the page's own
+  // navigation survives and reload and copy-link work again.
+  function repairAddress() {
+    try {
+      if (location.href.indexOf(selfOrigin + route) === 0) return;
+      var drifted = location.pathname + location.search + location.hash;
+      var proxied = proxyFor(new URL(drifted, targetUrl()).href);
+      if (!proxied || proxied.indexOf(selfOrigin + route) !== 0) return;
+      history.replaceState(history.state, document.title, proxied);
+    } catch (error) {
+      /* the page still renders; only the address bar is off */
+    }
+  }
+
+  try {
+    setInterval(repairAddress, 250);
+    window.addEventListener('popstate', repairAddress);
+    window.addEventListener('hashchange', repairAddress);
+  } catch (error) {
+    /* ignore */
+  }
+
   // If the address bar was moved onto a path of ours before this shim ran, put
   // the real proxied URL back so reload and copy-link work.
   (function restoreAddress() {

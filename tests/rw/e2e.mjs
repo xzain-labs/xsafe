@@ -248,6 +248,17 @@ try {
     writeError: window.__writeError,
   }));
   await historyTab.close();
+
+  // The same thing done from a frame's own realm, which no wrapper in this
+  // document can intercept: the address bar has to be repaired after the fact.
+  const frameTab = await browser.newPage();
+  await frameTab.goto(`${site}/frame-writer`, { waitUntil: 'domcontentloaded', timeout: 20000 });
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  browserReport.frameWriter = await frameTab.evaluate(() => ({
+    href: location.href,
+    out: document.getElementById('out')?.textContent,
+  }));
+  await frameTab.close();
 } finally {
   await browser.close();
 }
@@ -273,6 +284,15 @@ check('browser: a page that writes its own pretty path keeps the address bar ser
   assert.ok(
     String(history.href).includes('/rw/http/127.0.0.1:') && String(history.href).includes('/watch?v=prototype'),
     `address bar left the proxied space or lost the page's own URL: ${history.href}`,
+  );
+});
+
+check('browser: a frame writing the top URL natively is repaired into the rw space', () => {
+  const frame = browserReport.frameWriter || {};
+  assert.equal(frame.out, 'frame wrote');
+  assert.ok(
+    String(frame.href).includes('/rw/http/127.0.0.1:') && String(frame.href).includes('/watch?v=frame'),
+    `address bar left the proxied space: ${frame.href}`,
   );
 });
 
