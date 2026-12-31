@@ -482,6 +482,7 @@ try {
   });
   await new Promise((resolve) => foreignServer.listen(0, '127.0.0.1', resolve));
   const foreignPort = foreignServer.address().port;
+  const foreignPage = `http://127.0.0.1:${foreignPort}/landing`;
   const routeEnds = {};
 
   const runRoute = async (name, action) => {
@@ -511,6 +512,34 @@ try {
       await tab.goto(`${site}/escape/${name}.html?${payload}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     });
   }
+
+  // A meta refresh created after load: the parsed-HTML rewrite never sees it,
+  // so this is the observer's own test. Read the attribute back as well as
+  // watching where the tab ends, or it passes on a page that never navigated.
+  await runRoute('meta refresh attribute', async (tab) => {
+    await tab.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    // A long delay so the tag can be read back before it fires: this is the
+    // observer's own assertion, and it fails on a page that never rewrote it.
+    routeEnds['meta refresh content'] = await tab.evaluate((target) => {
+      const meta = document.createElement('meta');
+      meta.setAttribute('http-equiv', 'refresh');
+      meta.setAttribute('content', '30;url=' + target);
+      document.head.appendChild(meta);
+      return new Promise((resolve) =>
+        setTimeout(() => resolve({ content: meta.getAttribute('content') || '', stillThere: Boolean(meta.parentNode) }), 300),
+      );
+    }, foreignPage);
+  });
+
+  await runRoute('meta refresh', async (tab) => {
+    await tab.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await tab.evaluate((target) => {
+      const meta = document.createElement('meta');
+      meta.setAttribute('http-equiv', 'refresh');
+      meta.setAttribute('content', '0;url=' + target);
+      document.head.appendChild(meta);
+    }, foreignPage);
+  });
 
   // A page listener in the capture phase that stops propagation must not be
   // able to run ahead of ours.
@@ -724,6 +753,15 @@ check('browser: a runtime-assembled location write is routed, not followed', () 
     assert.ok(url.startsWith(base), `${name} left the proxy: ${url}`);
   }
 });
+
+check('browser: a meta refresh added after load is rewritten in place', () => {
+  const written = browserReport.routeEnds?.['meta refresh content'] || {};
+  assert.ok(String(written.content || '').includes('/direct/'), `the tag was not rewritten: ${JSON.stringify(written)}`);
+  assert.ok(written.stillThere, 'the tag was removed instead of routed');
+});
+
+check('browser: a meta refresh added after load lands on the proxied copy', () =>
+  assert.ok(String(browserReport.routeEnds?.['meta refresh'] || '').startsWith(base), browserReport.routeEnds?.['meta refresh']));
 
 check('browser: a click cannot be stopped ahead of our handler', () => {
   const url = String(browserReport.routeEnds?.['stopped propagation'] || '');
