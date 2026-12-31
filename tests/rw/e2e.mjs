@@ -235,6 +235,19 @@ try {
   await cspPageTab.goto(`${site}/csp.html`, { waitUntil: 'domcontentloaded', timeout: 20000 });
   browserReport.cspTitle = await cspPageTab.title();
   await cspPageTab.close();
+
+  // A page that writes a pretty path of its own onto our origin, the way a real
+  // watch page does. The address bar must stay on a URL the engine can serve.
+  const historyTab = await browser.newPage();
+  await historyTab.goto(`${site}/watch?v=jNQXAC9IVRw`, { waitUntil: 'domcontentloaded', timeout: 20000 });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  browserReport.history = await historyTab.evaluate(() => ({
+    href: location.href,
+    title: document.title,
+    rendered: document.getElementById('ok')?.textContent,
+    writeError: window.__writeError,
+  }));
+  await historyTab.close();
 } finally {
   await browser.close();
 }
@@ -252,6 +265,17 @@ check('browser: video is playable', () => assert.ok(browserReport.text.videoRead
 check('browser: video duration read', () => assert.ok(browserReport.text.videoDuration > 2));
 check('browser: no page errors', () => assert.deepEqual(browserReport.errors, []));
 check('browser: csp page script ran', () => assert.equal(browserReport.cspTitle, 'csp ran'));
+check('browser: a page that writes its own pretty path keeps the address bar servable', () => {
+  const history = browserReport.history || {};
+  assert.equal(history.title, 'watch page');
+  assert.equal(history.rendered, 'rendered');
+  assert.equal(history.writeError, '', `the page's own history write failed: ${history.writeError}`);
+  assert.ok(
+    String(history.href).includes('/rw/http/127.0.0.1:') && String(history.href).includes('/watch?v=prototype'),
+    `address bar left the proxied space or lost the page's own URL: ${history.href}`,
+  );
+});
+
 check('browser: the shared composer emits the rw shape', () =>
   assert.equal(browserReport.composer?.absolute, '/direct/abcdefghijklmnop/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw'));
 

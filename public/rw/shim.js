@@ -199,19 +199,69 @@
     };
   }
 
+  // A history entry has to be a URL the engine can serve again: a reload or a
+  // copied link lands on whatever the address bar holds. A page that writes a
+  // pretty path of its own (`/watch?v=…`) onto our origin leaves a URL that
+  // means nothing to the engine, so every write is coerced into the proxied
+  // space, and a write that cannot be is dropped (the real URL stays).
+  function historyUrl(value) {
+    var proxied = toProxy(value);
+    if (typeof proxied !== 'string' || !proxied) return '';
+    if (proxied.indexOf(selfOrigin + route) === 0) return proxied;
+    try {
+      var url = new URL(proxied, selfOrigin);
+      if (url.origin === selfOrigin) {
+        // A path on our own origin that is not ours: it belongs to the site.
+        if (url.pathname.indexOf(route) === 0) return url.href;
+        return proxyFor(new URL(url.pathname + url.search + url.hash, targetUrl()).href);
+      }
+      return proxyFor(url.href);
+    } catch (error) {
+      return '';
+    }
+  }
+
+  // Both the instance and the prototype: compiled page code sometimes calls
+  // History.prototype.replaceState.call(history, …), which walks past a wrapper
+  // that only shadows the instance method. A write that gets past this puts a
+  // pretty path of the site's on our origin, and reload and copy-link break.
   ['pushState', 'replaceState'].forEach(function (name) {
-    var real = history[name];
+    var real = (typeof History !== 'undefined' && History.prototype[name]) || history[name];
     if (!real) return;
-    history[name] = function (state, title, url) {
+    var wrapped = function (state, title, url) {
       var args = Array.prototype.slice.call(arguments);
       if (url) {
-        var proxied = toProxy(url);
-        // The history API refuses a cross-origin URL, and ours is same-origin.
-        args[2] = proxied;
+        var proxied = historyUrl(url);
+        // A URL we cannot serve is worse than no URL: keep the real one.
+        if (proxied) args[2] = proxied;
+        else args.length = 2;
       }
       return real.apply(history, args);
     };
+    try {
+      if (typeof History !== 'undefined') History.prototype[name] = wrapped;
+    } catch (error) {
+      /* frozen prototype: the instance wrapper below still covers the usual call */
+    }
+    try {
+      history[name] = wrapped;
+    } catch (error) {
+      /* ignore */
+    }
   });
+
+  // If the address bar was moved onto a path of ours before this shim ran, put
+  // the real proxied URL back so reload and copy-link work.
+  (function restoreAddress() {
+    try {
+      if (!cfg.page) return;
+      if (location.href.indexOf(selfOrigin + route) === 0) return;
+      var real = proxyFor(cfg.page);
+      if (real && real.indexOf(selfOrigin + route) === 0) history.replaceState(history.state, document.title, real);
+    } catch (error) {
+      /* the page still renders; only the address bar is off */
+    }
+  })();
 
   // ---- element URL properties -------------------------------------------
 

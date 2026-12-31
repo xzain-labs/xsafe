@@ -231,6 +231,22 @@ export async function startOrigin() {
       if (pages[name]) return send(200, { 'content-type': 'text/html; charset=utf-8' }, pages[name]);
       return send(404, { 'content-type': 'text/plain' }, 'no such escape page');
     }
+    if (url.pathname === '/watch') {
+      // A page that writes a pretty path of its own onto our origin, the way a
+      // real watch page does. The address bar must stay on a URL the engine can
+      // serve again, or reload and copy-link break.
+      return send(200, { 'content-type': 'text/html; charset=utf-8' }, `<!doctype html><title>watch page</title>
+<body><h1>watch page</h1><p id="ok">rendered</p>
+<script>
+// The page moves its own address to a new watch URL, exactly as a real page
+// does after a soft navigation. It must land on a URL the engine can serve.
+window.__writeError = '';
+try { history.replaceState(history.state, document.title, '/watch?v=other'); } catch (e) { window.__writeError = String(e); }
+// Compiled page code sometimes reaches the method through the prototype, which
+// walks past a wrapper that only shadows the instance.
+try { History.prototype.replaceState.call(history, history.state, document.title, '/watch?v=prototype'); } catch (e) { window.__writeError = String(e); }
+</script></body>`);
+    }
     if (url.pathname === '/escape/churn.html') {
       // A page that mutates its DOM hard, the way a heavy app does. With a DOM
       // observer stripping attributes this is where the renderer died.
