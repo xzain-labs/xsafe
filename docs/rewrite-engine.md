@@ -148,10 +148,29 @@ What makes that hold:
   including `setAttribute` and `innerHTML`, which never pass through the property
   setters.
 
+A page can also set `integrity` on a script or a link after parsing; the shim
+watches for that and drops it, because a digest over the site's bytes can never
+match what we serve.
+
 Still open, and not closable from inside a page: a script that builds an absolute
 URL at runtime (concatenation, not a literal we can see) and hands it to a
 location setter. `location` is unforgeable, so no page script can intercept that
 write. The escape harness is the thing that catches it if it ever fires.
+
+## Observing a real page
+
+`node tests/rw/youtube-escape.mjs <url> --seconds N` loads any URL through the
+router in Chrome, samples the top document every three seconds, and records every
+main-frame navigation with the CDP initiator stack, so a page that leaves names
+the script that navigated.
+
+Run against `https://www.youtube.com/watch?v=jNQXAC9IVRw` from this machine
+(31 Dec 2026): the document stayed ours for the whole 22 s, the only navigation
+was YouTube's own 302 to `google.com/sorry/index` — a bot check — and that
+redirect stayed inside our path. The watch page never booted (40 elements, no
+player), so nothing here says anything about the player. The embed page
+(`/embed/jNQXAC9IVRw`) stayed ours for 16 s with the player element present and
+no media attached, YouTube answering 403 to its own endpoints.
 
 ## Known gaps
 

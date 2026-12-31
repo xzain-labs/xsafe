@@ -285,6 +285,28 @@
     true,
   );
 
+  // A page can set integrity on a script or a link after the document is
+  // parsed, and a digest over the site's bytes never matches what we serve.
+  // Dropping it is the only correct answer: the resource is ours now.
+  try {
+    var integrityObserver = new MutationObserver(function (records) {
+      records.forEach(function (record) {
+        var node = record.target;
+        if (!node || node.nodeType !== 1) return;
+        if (node.hasAttribute && node.hasAttribute('integrity')) node.removeAttribute('integrity');
+        if (node.hasAttribute && node.hasAttribute('crossorigin')) node.removeAttribute('crossorigin');
+      });
+    });
+    integrityObserver.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['integrity', 'crossorigin'],
+    });
+  } catch (error) {
+    /* no MutationObserver: the server-side strip still applies */
+  }
+
   // ---- origin identity ---------------------------------------------------
 
   if (!skip('domain')) try {
