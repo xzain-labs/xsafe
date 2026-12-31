@@ -86,6 +86,7 @@ export function shimTag({ base, pageUrl, origin, cookies = '' }) {
     cookies: cookies || [],
   };
   return (
+    `<script src="${base}/rw/_xsafe/compose.js"></script>` +
     `<script>window.__xsafe=${JSON.stringify(config).replace(/</g, '\\u003c')};</script>` +
     `<script src="${base}/rw/_xsafe/shim.js"></script>`
   );

@@ -97,6 +97,10 @@ function escapePages(origin) {
     'pushstate-absolute': wrap('pushstate-absolute', `history.pushState({},'',${JSON.stringify(away)});`),
     'window-location-href': wrap('window-location-href', `window.location.href=${JSON.stringify(away)};`),
     'location-bare': wrap('location-bare', `location=${JSON.stringify(away)};`),
+    // A root-relative path assigned to location: it arrives at our own root with
+    // no session in it, which is what the router used to answer with "Unknown
+    // config".
+    'location-root-relative': wrap('location-root-relative', `location='/page2.html';`),
     // A page that decides it is somewhere it should not be and navigates to its
     // canonical URL: the exact shape of a player that finds itself rewritten.
     'surface-consistency': wrap(
@@ -226,6 +230,29 @@ export async function startOrigin() {
       const pages = escapePages(origin);
       if (pages[name]) return send(200, { 'content-type': 'text/html; charset=utf-8' }, pages[name]);
       return send(404, { 'content-type': 'text/plain' }, 'no such escape page');
+    }
+    if (url.pathname === '/escape/churn.html') {
+      // A page that mutates its DOM hard, the way a heavy app does. With a DOM
+      // observer stripping attributes this is where the renderer died.
+      return send(200, { 'content-type': 'text/html; charset=utf-8' }, `<!doctype html><title>churn</title>
+<body id="escape-page"><h1>churn</h1><div id="host"></div>
+<script>
+var host = document.getElementById('host');
+var n = 0;
+function tick() {
+  for (var i = 0; i < 200; i += 1) {
+    var s = document.createElement('script');
+    s.setAttribute('integrity', 'sha384-not-a-real-hash');
+    s.textContent = '';
+    host.appendChild(s);
+    s.remove();
+  }
+  n += 1;
+  document.title = 'churn ' + n;
+  if (n < 400) setTimeout(tick, 0);
+}
+tick();
+</script></body>`);
     }
     if (url.pathname === '/manifest.json') {
       return send(200, { 'content-type': 'application/manifest+json' }, JSON.stringify({

@@ -153,6 +153,15 @@ const manifest = await get(`${site}/manifest.json`);
 const manifestBody = await manifest.json();
 check('manifest icon paths are rewritten', () => assert.match(manifestBody.icons[0].src, new RegExp(`^/direct/${session.hash}/rw/http/127\\.0\\.0\\.1:${origin.port}/icon-192\\.png$`)));
 
+// ---- one composer for proxied URLs -------------------------------------
+
+const { encodeWithBase } = await import('../../src/rw/url.js');
+check('the server composer puts rw/<scheme>/ before the host', () => {
+  const composed = encodeWithBase(`/direct/${session.hash}`, 'https://www.youtube.com/watch?v=jNQXAC9IVRw');
+  assert.equal(composed, `/direct/${session.hash}/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw`);
+  assert.ok(composed.indexOf('/rw/https/') < composed.indexOf('www.youtube.com'));
+});
+
 // ---- the browser -------------------------------------------------------
 
 const { default: puppeteer } = await import('puppeteer-core');
@@ -193,6 +202,11 @@ try {
     videoDuration: document.getElementById('video')?.duration,
     linkHref: document.getElementById('root')?.href,
   }));
+  browserReport.composer = await page.evaluate(() => {
+    const compose = window.__xsafeCompose;
+    if (!compose) return null;
+    return compose.rwPath('/direct', 'abcdefghijklmnop', 'https://www.youtube.com/watch?v=jNQXAC9IVRw');
+  });
   browserReport.errors = errors;
   browserReport.requests = requests;
   await page.screenshot({ path: '/tmp/rw-browser.png', fullPage: false });
@@ -218,6 +232,8 @@ check('browser: video is playable', () => assert.ok(browserReport.text.videoRead
 check('browser: video duration read', () => assert.ok(browserReport.text.videoDuration > 2));
 check('browser: no page errors', () => assert.deepEqual(browserReport.errors, []));
 check('browser: csp page script ran', () => assert.equal(browserReport.cspTitle, 'csp ran'));
+check('browser: the shared composer emits the rw shape', () =>
+  assert.equal(browserReport.composer, '/direct/abcdefghijklmnop/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw'));
 
 console.log('\nbrowser report:', JSON.stringify(browserReport, null, 2));
 

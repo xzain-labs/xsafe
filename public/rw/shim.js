@@ -26,9 +26,25 @@
   }
 
   function proxyFor(absolute) {
+    // One composer for the whole codebase: the shared one when the page loaded
+    // it, this copy otherwise. Both emit /<config>/<session>/rw/<scheme>/<host>.
+    var compose = window.__xsafeCompose;
+    if (compose && typeof compose.rwPath === 'function') {
+      // cfg.base is the session base (/<config>/<session>); the composer wants
+      // the two halves separately.
+      var sessionId = sessionOf(base);
+      var configBase = sessionId ? base.slice(0, base.length - sessionId.length - 1) : base;
+      var composed = compose.rwPath(configBase, sessionId, absolute);
+      if (composed) return selfOrigin + composed;
+    }
     var url = new URL(absolute);
     var scheme = url.protocol.slice(0, -1);
     return selfOrigin + route + scheme + '/' + url.host + url.pathname + url.search;
+  }
+
+  function sessionOf(sessionBase) {
+    var parts = String(sessionBase || '').split('/').filter(Boolean);
+    return parts[parts.length - 1] || '';
   }
 
   /** Any URL a script hands us -> the URL we should actually request. */
@@ -287,25 +303,39 @@
 
   // A page can set integrity on a script or a link after the document is
   // parsed, and a digest over the site's bytes never matches what we serve.
-  // Dropping it is the only correct answer: the resource is ours now.
+  // Dropping it is the only correct answer: the resource is ours now. This is
+  // done at the point of writing rather than by watching the DOM: an observer
+  // over a page that mutates constantly turns into its own work, and a page that
+  // re-adds the attribute turns into a loop.
+  var STRIPPED_ATTRIBUTES = ['integrity', 'crossorigin'];
+
   try {
-    var integrityObserver = new MutationObserver(function (records) {
-      records.forEach(function (record) {
-        var node = record.target;
-        if (!node || node.nodeType !== 1) return;
-        if (node.hasAttribute && node.hasAttribute('integrity')) node.removeAttribute('integrity');
-        if (node.hasAttribute && node.hasAttribute('crossorigin')) node.removeAttribute('crossorigin');
-      });
-    });
-    integrityObserver.observe(document.documentElement, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ['integrity', 'crossorigin'],
-    });
+    var realSetAttribute = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function (name, value) {
+      if (typeof name === 'string' && STRIPPED_ATTRIBUTES.indexOf(name.toLowerCase()) !== -1) return undefined;
+      return realSetAttribute.call(this, name, value);
+    };
   } catch (error) {
-    /* no MutationObserver: the server-side strip still applies */
+    /* nothing to do: the server-side strip still applies */
   }
+
+  [[window.HTMLScriptElement, 'integrity'], [window.HTMLLinkElement, 'integrity']].forEach(function (pair) {
+    var proto = pair[0] && pair[0].prototype;
+    if (!proto) return;
+    try {
+      Object.defineProperty(proto, pair[1], {
+        configurable: true,
+        get: function () {
+          return '';
+        },
+        set: function () {
+          /* a digest over the site's bytes cannot match what we serve */
+        },
+      });
+    } catch (error) {
+      /* leave it alone */
+    }
+  });
 
   // ---- origin identity ---------------------------------------------------
 

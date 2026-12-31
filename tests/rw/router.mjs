@@ -102,6 +102,33 @@ try {
     assert.match(String(cssWithReferer.headers.get('content-type')), /^text\/css/);
   });
 
+  // A root-relative navigation the site's own script builds (`/watch?v=...`)
+  // arrives at our root with a proxied page as referer. It has to land back
+  // inside that session's rw space, not at our root and not double-prefixed.
+  const rootRelative = `http://127.0.0.1:${port}/watch?v=jNQXAC9IVRw`;
+  const redirected = await fetch(rootRelative, { redirect: 'manual', headers: { referer: pageUrl } });
+  check('a root-relative navigation with a proxied referer lands inside the rw space', () => {
+    assert.equal(redirected.status, 302);
+    const location = String(redirected.headers.get('location'));
+    assert.match(location, new RegExp(`^/direct/${hash}/rw/http/127\\.0\\.0\\.1:${origin.port}/watch\\?v=jNQXAC9IVRw$`));
+    assert.equal(location.includes('/rw/http/127.0.0.1:' + origin.port + '/direct/'), false);
+  });
+
+  const unrooted = await fetch(rootRelative, { redirect: 'manual' });
+  check('the same path with no proxied referer is not redirected', () => {
+    assert.notEqual(unrooted.status, 302);
+  });
+
+  // The session's own endpoints are the app's, not the site's: the shim fetches
+  // _cookies on every load and the fallback used to re-prefix it.
+  const cookies = await fetch(`http://127.0.0.1:${port}/direct/${hash}/_cookies?url=x`, {
+    redirect: 'manual',
+    headers: { referer: pageUrl },
+  });
+  check('a session endpoint requested with a proxied referer is not redirected', () => {
+    assert.notEqual(cookies.status, 302);
+  });
+
   const { default: puppeteer } = await import('puppeteer-core');
   const browser = await puppeteer.launch({
     executablePath: '/usr/bin/google-chrome',

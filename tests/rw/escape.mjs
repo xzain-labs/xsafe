@@ -84,6 +84,7 @@ const cases = [
   ['location-bare', 'a bare location = absolute assignment'],
   ['surface-consistency', 'a page that navigates to its canonical URL when the URL surfaces disagree'],
   ['canonical-link', 'a page that navigates to its canonical link when it differs from location.href'],
+  ['location-root-relative', 'a bare location = "/path" assignment, which lands at our root'],
 ];
 
 const report = [];
@@ -93,6 +94,22 @@ for (const [name] of cases) {
   report.push(outcome);
   console.log(`  ${outcome.stayed ? 'stayed' : 'LEFT  '} ${name} -> ${outcome.url.slice(0, 100)}`);
 }
+
+// A page that mutates the DOM hard must not take the renderer down.
+const churnPage = await browser.newPage();
+let crashed = null;
+churnPage.on('error', (error) => {
+  crashed = error.message;
+});
+await churnPage.goto(`${prefix}/escape/churn.html`, { waitUntil: 'domcontentloaded', timeout: 45000 });
+await new Promise((resolve) => setTimeout(resolve, 4000));
+let churnState = null;
+try {
+  churnState = await churnPage.evaluate(() => ({ title: document.title, nodes: document.querySelectorAll('*').length }));
+} catch (error) {
+  churnState = { error: error.message };
+}
+await churnPage.close();
 
 await browser.close();
 server.close();

@@ -331,7 +331,13 @@ function syncFromFrame() {
   lastAddress = decoded;
   input.value = pretty(decoded);
   try {
-    history.replaceState(null, '', `${base}/${session}/${pretty(decoded)}`);
+    // The address bar gets the rw shape, composed by the same function the
+    // engine uses: /<config>/<session>/rw/<scheme>/<host><path>. The old
+    // /<config>/<session>/<target> shape is not a proxied URL at all, and a
+    // reload of it lands back on this launcher.
+    const rwPath = window.__xsafeCompose && window.__xsafeCompose.rwPath;
+    const address = rwPath ? rwPath(base, session, decoded) : '';
+    if (address) history.replaceState(null, '', address);
   } catch {
     /* replaceState can fail on very long URLs; the page still works */
   }

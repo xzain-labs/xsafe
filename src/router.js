@@ -11,7 +11,7 @@ import { SessionStore, readInternalToken } from './store.js';
 import { createWorkerApp } from './worker.js';
 import { createWispHandler } from './wisp.js';
 import { Blocklist } from './blocklist.js';
-import { createRewriteWsHandler } from './rw/index.js';
+import { createRewriteWsHandler, originFallback } from './rw/index.js';
 import { isConfigId, slugify, safeEqual, normaliseTarget, ensureAdminToken } from './util.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -291,10 +291,13 @@ export async function startRouter() {
 
   app.use(express.static(path.join(publicDir, 'dashboard'), { index: 'index.html', extensions: ['html'] }));
 
-  // The server-side engine's last-resort route lives inside the app that serves
-  // the session, not here: mounted at router level it runs before the hand-off,
-  // sees a request that is already a proxied path, and prefixes it again. Every
-  // stylesheet then redirects until the browser gives up. See tests/rw/router.mjs.
+  // A page rewritten by the server-side engine sometimes navigates to a
+  // root-relative path of its own (`/watch?v=…`), which arrives at our root with
+  // no session in it. The referrer says which session and site it belonged to,
+  // so it is redirected back into that session's proxy path. The handler skips
+  // paths that are already proxied, which is what made an earlier version of
+  // this loop; see tests/rw/router.mjs.
+  app.use(originFallback({ store: directStore, log }));
 
   // ---- public routing ----------------------------------------------------
 

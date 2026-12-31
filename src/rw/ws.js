@@ -118,6 +118,18 @@ export function createRewriteWsHandler({ base, store, log = () => {} }) {
   };
 }
 
+/** Serve the shared URL composer. */
+export function composerHandler(req, res) {
+  try {
+    const code = fs.readFileSync(path.join(publicDir, 'rw', 'compose.js'), 'utf8');
+    res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+    res.end(code);
+  } catch (err) {
+    res.writeHead(500, { 'content-type': 'text/plain' });
+    res.end(`composer missing: ${err.message}`);
+  }
+}
+
 /** Serve the in-page shim. Read per request so an edit needs no restart. */
 export function shimHandler(req, res) {
   try {
