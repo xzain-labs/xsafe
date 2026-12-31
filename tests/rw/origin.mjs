@@ -97,6 +97,20 @@ function escapePages(origin) {
     'pushstate-absolute': wrap('pushstate-absolute', `history.pushState({},'',${JSON.stringify(away)});`),
     'window-location-href': wrap('window-location-href', `window.location.href=${JSON.stringify(away)};`),
     'location-bare': wrap('location-bare', `location=${JSON.stringify(away)};`),
+    // The same three, with the URL assembled at runtime so the literal rewriter
+    // cannot pre-route it: only the shim's call rewriting can catch these.
+    'location-bare-runtime': wrap(
+      'location-bare-runtime',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');location=p[0]+p[1];`,
+    ),
+    'window-location-runtime': wrap(
+      'window-location-runtime',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');window.location=p[0]+p[1];`,
+    ),
+    'location-eval-runtime': wrap(
+      'location-eval-runtime',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');eval('location=' + JSON.stringify(p[0]+p[1]));`,
+    ),
     // A root-relative path assigned to location: it arrives at our own root with
     // no session in it, which is what the router used to answer with "Unknown
     // config".
@@ -118,6 +132,11 @@ function escapePages(origin) {
       `<link rel="canonical" href="${away}">`,
     ),
   };
+}
+
+/** The escape matrix's page names, so a suite can exercise every one of them. */
+export function escapePageNames() {
+  return Object.keys(escapePages('http://origin.test'));
 }
 
 export async function startOrigin() {
@@ -295,6 +314,11 @@ tick();
     }
     if (url.pathname === '/redirect') {
       return send(302, { location: '/page2.html' }, '');
+    }
+    if (url.pathname === '/redirect-to') {
+      // A redirect the site itself hands out, to any absolute URL: the proxy has
+      // to rewrite the Location it forwards, or the tab follows it out.
+      return send(302, { location: url.searchParams.get('to') || '/page2.html' }, '');
     }
     if (url.pathname === '/csp.html') {
       return send(200, {

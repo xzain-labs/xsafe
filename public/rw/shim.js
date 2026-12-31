@@ -149,8 +149,28 @@
     return null;
   }
 
+  /** Route a value and navigate this frame; a value we cannot serve is dropped. */
+  function navigate(value) {
+    var target = routed(value);
+    if (!target) return;
+    location.href = target;
+  }
+
+  /** The same, for another same-origin frame (top / parent). */
+  function navigateFrame(frame, value) {
+    var target = routed(value);
+    if (!target) return;
+    try {
+      frame.location.href = target;
+    } catch (error) {
+      /* a frame we cannot reach: nothing safe to do */
+    }
+  }
+
   var xsafe = {
     base: base,
+    navigate: navigate,
+    navigateFrame: navigateFrame,
     route: route,
     page: pageUrl,
     toProxy: toProxy,
@@ -478,7 +498,7 @@
   // An href can be created by innerHTML, by setAttribute, or by a template that
   // never goes through the property setters above. The click is the last place
   // where every one of those paths is visible, so the guard lives there.
-  document.addEventListener(
+  window.addEventListener(
     'click',
     function (event) {
       var node = event.target;
@@ -517,7 +537,7 @@
     true,
   );
 
-  document.addEventListener(
+  window.addEventListener(
     'submit',
     function (event) {
       var form = event.target;
@@ -542,6 +562,45 @@
     },
     true,
   );
+
+  // A meta refresh inserted after load navigates the top frame without going
+  // through any API a shim can wrap, so watch the tree for one: route its URL,
+  // and drop the tag when the URL is one we cannot serve.
+  function guardMeta(node) {
+    if (!node || node.nodeType !== 1) return;
+    var metas;
+    if (node.tagName === 'META') metas = [node];
+    else if (node.querySelectorAll) metas = node.querySelectorAll('meta[http-equiv]');
+    else return;
+    for (var i = 0; i < metas.length; i += 1) {
+      var meta = metas[i];
+      if (String(meta.getAttribute('http-equiv') || '').toLowerCase() !== 'refresh') continue;
+      var content = String(meta.getAttribute('content') || '');
+      var match = /^\s*([0-9.]*)\s*[;,]?\s*url\s*=\s*(.+)$/i.exec(content);
+      if (!match) continue;
+      var raw = match[2].replace(/^['"]|['"]$/g, '').trim();
+      var target = routed(raw);
+      if (!target) {
+        if (meta.parentNode) meta.parentNode.removeChild(meta);
+        continue;
+      }
+      meta.setAttribute('content', (match[1] || '0') + ';url=' + target);
+    }
+  }
+
+  function watchMeta() {
+    if (!document.documentElement) return;
+    guardMeta(document.documentElement);
+    if (typeof MutationObserver === 'undefined') return;
+    new MutationObserver(function (records) {
+      for (var i = 0; i < records.length; i += 1) {
+        var added = records[i].addedNodes;
+        for (var j = 0; j < added.length; j += 1) guardMeta(added[j]);
+      }
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
+
+  watchMeta();
 
   // A page can set integrity on a script or a link after the document is
   // parsed, and a digest over the site's bytes never matches what we serve.

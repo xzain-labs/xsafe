@@ -34,6 +34,8 @@ const { createRewriteWsHandler } = await import('../../src/rw/ws.js');
 fs.rmSync('/tmp/xsafe-rw-e2e', { recursive: true, force: true });
 
 const origin = await startOrigin();
+const { escapePageNames: escapePageNamesOf } = await import('./origin.mjs');
+const escapePageNames = escapePageNamesOf();
 const store = await new SessionStore({ dir: '/tmp/xsafe-rw-e2e', config: 'direct' }).load();
 const session = store.create({ label: 'e2e' });
 const blocklist = new Blocklist({ dataDir: '/tmp/xsafe-rw-e2e' });
@@ -468,6 +470,78 @@ try {
 
   // The /leak- URLs are the CSP probe's deliberate attempts; they are checked
   // on their own, against what the origin actually received.
+  // ---- top-level navigation ------------------------------------------------
+  // Every route a page has for moving the tab. Each runs in its own tab so one
+  // navigation cannot hide the next, and the target is assembled at runtime
+  // wherever the route allows it, so the literal rewriter cannot pre-route it.
+  const foreignHits = [];
+  const foreignServer = http.createServer((req, res) => {
+    foreignHits.push(req.url);
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><title>foreign landing</title>foreign');
+  });
+  await new Promise((resolve) => foreignServer.listen(0, '127.0.0.1', resolve));
+  const foreignPort = foreignServer.address().port;
+  const routeEnds = {};
+
+  const runRoute = async (name, action) => {
+    const tab = await browser.newPage();
+    try {
+      await action(tab);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      routeEnds[name] = tab.url();
+    } catch (error) {
+      routeEnds[name] = `error: ${String(error).slice(0, 90)}`;
+    }
+    await tab.close();
+  };
+
+  // The escape matrix the fixture already carried, now actually exercised.
+  for (const name of escapePageNames) {
+    await runRoute(`escape:${name}`, async (tab) => {
+      await tab.goto(`${site}/escape/${name}.html`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    });
+  }
+
+  // Runtime-assembled targets, including the two the rewriter now turns into a
+  // call and the one inside eval that it cannot see.
+  for (const name of ['location-bare-runtime', 'window-location-runtime', 'location-eval-runtime']) {
+    await runRoute(`runtime:${name}`, async (tab) => {
+      const payload = encodeURIComponent(`http://127.0.0.1:${foreignPort}|/landing`);
+      await tab.goto(`${site}/escape/${name}.html?${payload}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    });
+  }
+
+  // A page listener in the capture phase that stops propagation must not be
+  // able to run ahead of ours.
+  await runRoute('stopped propagation', async (tab) => {
+    await tab.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await tab.evaluate((port) => {
+      window.addEventListener('click', (event) => event.stopImmediatePropagation(), true);
+      const target = ['http', '://', '127.0.0.1:', String(port), '/landing'].join('');
+      const anchor = document.createElement('a');
+      anchor.setAttribute('href', target);
+      document.body.appendChild(anchor);
+      anchor.click();
+    }, foreignPort);
+  });
+
+  // Positive control: a normal navigation still navigates, and lands proxied.
+  await runRoute('positive control', async (tab) => {
+    await tab.goto(pageUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await tab.evaluate(() => {
+      const anchor = document.createElement('a');
+      anchor.setAttribute('href', '/page2.html');
+      document.body.appendChild(anchor);
+      anchor.click();
+    });
+  });
+
+  browserReport.routeEnds = routeEnds;
+  browserReport.foreignHits = foreignHits.slice();
+  browserReport.foreignPort = foreignPort;
+  await foreignServer.close();
+
   browserReport.strayRequests = requests.filter(
     (url) => url.startsWith(origin.origin + '/') && !url.includes('/leak-csp-'),
   );
@@ -633,6 +707,51 @@ check('browser: the CSP stops requests the shim never sees', () => {
   assert.ok(attempted.length >= 3, `the probe did not attempt anything: ${JSON.stringify(attempted)}`);
   assert.deepEqual(browserReport.leakHits || [], [], `the target origin was reached: ${JSON.stringify(browserReport.leakHits)}`);
 });
+
+check('browser: no escape page leaves the proxy', () => {
+  const ends = browserReport.routeEnds || {};
+  const strays = escapePageNames.filter((name) => {
+    const url = String(ends[`escape:${name}`] || '');
+    return !url.startsWith(base);
+  });
+  assert.deepEqual(strays.map((name) => [name, ends[`escape:${name}`]]), []);
+});
+
+check('browser: a runtime-assembled location write is routed, not followed', () => {
+  const ends = browserReport.routeEnds || {};
+  for (const name of ['location-bare-runtime', 'window-location-runtime']) {
+    const url = String(ends[`runtime:${name}`] || '');
+    assert.ok(url.startsWith(base), `${name} left the proxy: ${url}`);
+  }
+});
+
+check('browser: a click cannot be stopped ahead of our handler', () => {
+  const url = String(browserReport.routeEnds?.['stopped propagation'] || '');
+  assert.ok(url.startsWith(base), `the tab left the proxy: ${url}`);
+});
+
+check('browser: a normal navigation still navigates', () => {
+  const url = String(browserReport.routeEnds?.['positive control'] || '');
+  assert.ok(url.startsWith(base), `the control did not stay on the proxy: ${url}`);
+  assert.match(url, /page2\.html/, `the control did not navigate at all: ${url}`);
+});
+
+check('browser: the only route that reached the foreign origin is the eval one', () => {
+  const ends = browserReport.routeEnds || {};
+  const prefix = `http://127.0.0.1:${browserReport.foreignPort}`;
+  const escaped = Object.entries(ends)
+    .filter(([, url]) => String(url).startsWith(prefix))
+    .map(([name]) => name);
+  // The proxy fetches the foreign page for the routes it reroutes, so a hit at
+  // the foreign origin is not proof of an escape; where the tab ended is.
+  assert.deepEqual(escaped, ['runtime:location-eval-runtime']);
+});
+
+check('browser: a location write inside eval still leaves the proxy (documented)', () =>
+  assert.ok(
+    !String(browserReport.routeEnds?.['runtime:location-eval-runtime'] || '').startsWith(base),
+    'eval is now interceptable: tighten this',
+  ));
 
 check('browser: a property write cannot smuggle a target URL past the check', () => {
   const writes = browserReport.propertyWrites || {};

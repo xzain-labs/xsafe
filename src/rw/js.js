@@ -1,4 +1,4 @@
-import { tokenizer } from 'acorn';
+import { parse, tokenizer } from 'acorn';
 
 import { encodeUrl, rewriteRef } from './url.js';
 
@@ -43,6 +43,77 @@ function absoluteUrlInString(value) {
   if (/^https?:\/\//i.test(value) || /^wss?:\/\//i.test(value)) return value;
   if (value.startsWith('//') && value.length > 2) return `https:${value}`;
   return null;
+}
+
+/**
+ * A bare `location = value` or `window.location = value` is a navigation that
+ * never touches a member we can redirect: the assignment goes straight to the
+ * native Location object, which is unforgeable. Rewriting the statement into a
+ * call is the only way to route a value the page assembles at runtime, so the
+ * parse tree is used to find each assignment and replace the whole expression.
+ * A file that does not parse is left to the token pass below.
+ */
+function locationAssignmentEdits(code) {
+  // Parsing is the expensive half of this pass, so skip the files that cannot
+  // contain the assignment at all.
+  if (!code.includes('location')) return [];
+  let tree;
+  try {
+    tree = parse(code, {
+      ecmaVersion: 'latest',
+      sourceType: 'script',
+      allowHashBang: true,
+      allowAwaitOutsideFunction: true,
+      allowReturnOutsideFunction: true,
+    });
+  } catch {
+    return [];
+  }
+
+  const edits = [];
+  const frameOf = (node) => {
+    if (!node) return null;
+    if (node.type === 'Identifier' && node.name === 'location') return 'self';
+    if (
+      node.type === 'MemberExpression' &&
+      !node.computed &&
+      node.property.type === 'Identifier' &&
+      node.property.name === 'location'
+    ) {
+      const object = node.object;
+      if (object.type !== 'Identifier') return null;
+      if (object.name === 'window' || object.name === 'self' || object.name === 'document') return 'self';
+      if (object.name === 'top' || object.name === 'parent') return object.name;
+    }
+    return null;
+  };
+
+  const walk = (node) => {
+    if (!node || typeof node.type !== 'string') return;
+    if (node.type === 'AssignmentExpression' && node.operator === '=') {
+      const frame = frameOf(node.left);
+      if (frame) {
+        const value = code.slice(node.right.start, node.right.end);
+        const text =
+          frame === 'self'
+            ? `(self.__xsafe&&self.__xsafe.navigate||function(v){location.href=v})(${value})`
+            : `(self.__xsafe&&self.__xsafe.navigateFrame||function(f,v){f.location.href=v})(${frame}, ${value})`;
+        edits.push({ start: node.start, end: node.end, text });
+      }
+    }
+    for (const key of Object.keys(node)) {
+      if (key === 'start' || key === 'end' || key === 'loc' || key === 'range') continue;
+      const value = node[key];
+      if (Array.isArray(value)) {
+        for (const item of value) walk(item);
+      } else if (value && typeof value.type === 'string') {
+        walk(value);
+      }
+    }
+  };
+
+  walk(tree);
+  return edits;
 }
 
 function tokensOf(code) {
@@ -226,8 +297,9 @@ export function rewriteJs(code, { base = '', pageUrl = '', selfOrigin = '' } = {
     }
   }
 
+  edits.push(...locationAssignmentEdits(code));
   if (!edits.length) return code;
-  edits.sort((a, b) => a.start - b.start);
+  edits.sort((a, b) => a.start - b.start || b.end - a.end);
   let out = '';
   let cursor = 0;
   for (const edit of edits) {
