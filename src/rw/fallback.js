@@ -16,7 +16,33 @@ function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export function originFallback({ base = '', store, log = () => {}, config = '' }) {
+/** `/google.com/watch?v=1` -> { scheme, host, path, search }, or null. */
+export function bareTarget(url) {
+  const [pathPart, ...rest] = String(url || '').split('?');
+  const search = rest.length ? `?${rest.join('?')}` : '';
+  const segments = pathPart.split('/').filter(Boolean);
+  if (!segments.length) return null;
+  const host = segments[0];
+  if (!/^[a-z0-9.-]+(?::\d+)?$/i.test(host)) return null;
+  if (!host.includes('.') && host !== 'localhost' && !host.includes(':')) return null;
+  const restPath = segments.length > 1 ? `/${segments.slice(1).join('/')}` : '';
+  return { scheme: 'https', host, path: restPath, search };
+}
+
+/**
+ * A browser navigation, not an asset. `Sec-Fetch-Mode` is authoritative when
+ * the browser sends it; otherwise fall back to what the request accepts.
+ */
+export function isNavigation(req) {
+  const mode = String(req.headers['sec-fetch-mode'] || '');
+  // `Sec-Fetch-Mode: navigate` is the browser's own word for it. Some clients
+  // (and Node's fetch) send `cors` for everything, so what the request accepts
+  // is the second signal rather than a fallback only when the header is absent.
+  if (mode === 'navigate') return true;
+  return /text\/html/i.test(String(req.headers.accept || ''));
+}
+
+export function originFallback({ base = '', store, log = () => {}, config = '', lookup = null, mint = null }) {
   const prefix = base ? escapeRegex(base) : '/[a-z0-9][a-z0-9-]{0,39}';
   const pattern = new RegExp(`(${prefix})/([a-z0-9]{8,64})/rw/([a-z]+)/([^/?#]+)`);
 
@@ -48,20 +74,17 @@ export function originFallback({ base = '', store, log = () => {}, config = '' }
     return null;
   }
 
-  /** `/google.com/watch?v=1` -> `https/google.com/watch?v=1`, or null. */
-  function bareTarget(url) {
-    const [pathPart, ...rest] = String(url || '').split('?');
-    const search = rest.length ? `?${rest.join('?')}` : '';
-    const segments = pathPart.split('/').filter(Boolean);
-    if (!segments.length) return null;
-    const host = segments[0];
-    if (!/^[a-z0-9.-]+(?::\d+)?$/i.test(host)) return null;
-    if (!host.includes('.') && host !== 'localhost' && !host.includes(':')) return null;
-    const restPath = segments.length > 1 ? `/${segments.slice(1).join('/')}` : '';
-    return { scheme: 'https', host, path: restPath, search };
-  }
+  // The session lives in the worker that serves the config. The router keeps
+  // its own copy for routing and it can be stale, so it passes its own lookup
+  // and mint; the worker uses the store it already holds.
+  const exists = lookup
+    ? async (hash) => Boolean(await lookup(hash))
+    : async (hash) => Boolean(store && typeof store.active === 'function' && store.active(hash));
+  const create = mint
+    ? async (label) => mint(label)
+    : async (label) => (store && typeof store.create === 'function' ? store.create({ label }).hash : '');
 
-  return function originFallbackHandler(req, res, next) {
+  return async function originFallbackHandler(req, res, next) {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
     if (ours.test(req.path)) return next();
     if (sessionScoped.test(req.path)) return next();
@@ -71,7 +94,7 @@ export function originFallback({ base = '', store, log = () => {}, config = '' }
 
     if (match) {
       const [, matchedBase, hash, scheme, host] = match;
-      if (!store.active(hash)) return next();
+      if (!(await exists(hash))) return next();
 
       const location = `${matchedBase}/${hash}/rw/${scheme}/${host}${req.originalUrl}`;
       log('rw_origin_fallback', { from: req.originalUrl.slice(0, 120), to: location.slice(0, 180) });
@@ -80,15 +103,24 @@ export function originFallback({ base = '', store, log = () => {}, config = '' }
     }
 
     // No usable referer: a shortcut path or a link opened in a new tab. The
-    // session cookie says whose request this is.
-    const session = cookieSession(req);
-    if (!session || !store.active(session.hash)) return next();
-    if (config && session.config && session.config !== config) return next();
+    // session cookie says whose request this is; with no cookie at all the
+    // path is still a way in, so a session is minted for it. Only a navigation
+    // is worth that: an asset that happens to look like a host path is not a
+    // page anyone asked to open.
+    if (!isNavigation(req)) return next();
     const target = bareTarget(req.originalUrl);
     if (!target) return next();
 
-    const location = `${base || `/${session.config}`}/${session.hash}/rw/${target.scheme}/${target.host}${target.path}${target.search}`;
-    log('rw_cookie_fallback', { from: req.originalUrl.slice(0, 120), to: location.slice(0, 180) });
+    const cookie = cookieSession(req);
+    const cookieOk = cookie && (!config || !cookie.config || cookie.config === config) && (await exists(cookie.hash));
+    const known = cookieOk ? cookie : null;
+
+    let hash = known ? known.hash : '';
+    if (!hash) hash = await create(target.host);
+    if (!hash) return next();
+    const configId = known ? known.config : config;
+    const location = `${base || `/${configId}`}/${hash}/rw/${target.scheme}/${target.host}${target.path}${target.search}`;
+    log(known ? 'rw_cookie_fallback' : 'rw_minted_from_bare_path', { from: req.originalUrl.slice(0, 120), to: location.slice(0, 180) });
     res.writeHead(302, { location, 'cache-control': 'no-store' });
     return res.end();
   };

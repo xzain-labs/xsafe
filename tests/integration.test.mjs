@@ -225,7 +225,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
 
     const friendly = await fetch(`${origin}/direct/example.com`, { redirect: 'manual' });
     assert.equal(friendly.status, 302);
-    assert.match(friendly.headers.get('location'), /^\/direct\/[a-z2-7]{26}\/example\.com$/);
+    assert.match(friendly.headers.get('location'), /^\/direct\/[a-z2-7]{26}\/rw\/https\/example\.com$/);
   });
 
   await t.test('unknown sessions and configs are refused', async () => {
@@ -240,7 +240,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
     const response = await fetch(`${origin}/us-21/example.com`, { redirect: 'manual' });
     assert.equal(response.status, 302);
     const location = response.headers.get('location');
-    assert.match(location, /^\/us-21\/[a-z2-7]{26}\/example\.com$/);
+    assert.match(location, /^\/us-21\/[a-z2-7]{26}\/rw\/https\/example\.com$/);
   });
 
   await t.test('revoking a session stops it immediately', async () => {

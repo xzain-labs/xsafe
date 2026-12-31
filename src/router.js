@@ -11,7 +11,7 @@ import { SessionStore, readInternalToken } from './store.js';
 import { createWorkerApp } from './worker.js';
 import { createWispHandler } from './wisp.js';
 import { Blocklist } from './blocklist.js';
-import { createRewriteWsHandler, originFallback } from './rw/index.js';
+import { createRewriteWsHandler, originFallback, encodeWithBase } from './rw/index.js';
 import { isConfigId, slugify, safeEqual, normaliseTarget, ensureAdminToken } from './util.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -297,7 +297,32 @@ export async function startRouter() {
   // so it is redirected back into that session's proxy path. The handler skips
   // paths that are already proxied, which is what made an earlier version of
   // this loop; see tests/rw/router.mjs.
-  app.use(originFallback({ store: directStore, log, config: 'direct' }));
+  app.use(
+    originFallback({
+      store: directStore,
+      log,
+      config: 'direct',
+      // The router's copy of the session file can be behind the worker that
+      // wrote it, so it re-reads before deciding, and it mints through the
+      // worker rather than writing a second copy of the same file.
+      lookup: async (hash) => {
+        try {
+          await directStore.load();
+        } catch {
+          /* keep whatever it has */
+        }
+        return directStore.active(hash);
+      },
+      mint: async (label) => {
+        const created = await callWorker('direct', '/internal/sessions', { method: 'POST', body: {}, token: internalToken });
+        if (!created.ok) {
+          log('rw_mint_failed', { label, error: created.error || '' });
+          return '';
+        }
+        return created.json.session.hash;
+      },
+    }),
+  );
 
   // ---- public routing ----------------------------------------------------
 
@@ -349,8 +374,11 @@ export async function startRouter() {
     const created = await callWorker(configId, '/internal/sessions', { method: 'POST', body: {}, token: internalToken });
     if (!created.ok) return notFound(res, 'Could not create a session on this config.', created.error || '');
     const hash = created.json.session.hash;
-    const target = normaliseTarget(rest).replace(/^https?:\/\//, '');
-    res.redirect(302, `/${configId}/${hash}/${target}`);
+    // Land on the proxied URL, not the bare /<config>/<session>/<target> shape:
+    // that shape is not a URL the engine serves, so the session appeared to
+    // start and then went nowhere. The host stays exactly as typed.
+    const encoded = encodeWithBase(`/${configId}/${hash}`, normaliseTarget(rest));
+    res.redirect(302, encoded || `/${configId}/${hash}/`);
   };
 
   app.get('/:configId/:second', friendly);

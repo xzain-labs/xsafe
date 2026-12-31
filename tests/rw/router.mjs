@@ -133,9 +133,10 @@ try {
 
   // A bare shortcut path, or a link opened in a new tab, carries no referer.
   // The cookie the engine sets on every proxied document says whose it is.
+  const nav = { redirect: 'manual', headers: { accept: 'text/html', 'sec-fetch-mode': 'navigate' } };
   const bare = await fetch(`http://127.0.0.1:${port}/google.com`, {
-    redirect: 'manual',
-    headers: { cookie: `xsafe_session=direct/${hash}` },
+    ...nav,
+    headers: { ...nav.headers, cookie: `xsafe_session=direct/${hash}` },
   });
   check('a bare shortcut path with a session cookie lands inside the rw space', () => {
     assert.equal(bare.status, 302);
@@ -143,18 +144,42 @@ try {
   });
 
   const bareWithQuery = await fetch(`http://127.0.0.1:${port}/google.com/search?q=x`, {
-    redirect: 'manual',
-    headers: { cookie: `xsafe_session=direct/${hash}` },
+    ...nav,
+    headers: { ...nav.headers, cookie: `xsafe_session=direct/${hash}` },
   });
   check('a bare shortcut path keeps its path and query', () => {
     assert.equal(bareWithQuery.status, 302);
     assert.equal(String(bareWithQuery.headers.get('location')), `/direct/${hash}/rw/https/google.com/search?q=x`);
   });
 
-  const bareNoCookie = await fetch(`http://127.0.0.1:${port}/google.com`, { redirect: 'manual' });
-  check('the same bare path with no session cookie is not redirected', () => {
-    assert.notEqual(bareNoCookie.status, 302);
+  // No cookie: the bare path is still a way in, so a session is minted for it.
+  const bareNoCookie = await fetch(`http://127.0.0.1:${port}/google.com`, nav);
+  check('a bare path with no session cookie mints one and lands in its rw space', () => {
+    assert.equal(bareNoCookie.status, 302);
+    assert.match(String(bareNoCookie.headers.get('location') || ''), /^\/direct\/[a-z0-9]{20,64}\/rw\/https\/google\.com$/);
   });
+
+  // An asset that happens to look like a host path is not a navigation.
+  const asset = await fetch(`http://127.0.0.1:${port}/stray.png`, { redirect: 'manual', headers: { accept: 'image/png' } });
+  check('an asset request is not redirected', () => assert.notEqual(asset.status, 302));
+
+  // The shape the whole app uses: a host where a session would sit.
+  const minted = await fetch(`http://127.0.0.1:${port}/direct/google.com`, nav);
+  const mintedLocation = String(minted.headers.get('location') || '');
+  check('a host after the config mints a session and lands in its rw space', () => {
+    assert.equal(minted.status, 302);
+    assert.match(mintedLocation, /^\/direct\/[a-z0-9]{20,64}\/rw\/https\/google\.com$/);
+  });
+
+  const mintedWithPath = await fetch(`http://127.0.0.1:${port}/direct/google.com/search?q=x`, nav);
+  check('a minted session keeps the host as typed and the path and query', () => {
+    assert.equal(mintedWithPath.status, 302);
+    assert.match(String(mintedWithPath.headers.get('location') || ''), /\/rw\/https\/google\.com\/search\?q=x$/);
+  });
+
+  // An existing session is used, not replaced.
+  const existing = await fetch(`http://127.0.0.1:${port}/direct/${hash}`, nav);
+  check('an existing session path is left to the app', () => assert.notEqual(existing.status, 302));
 
   // The session's own endpoints are the app's, not the site's: the shim fetches
   // _cookies on every load and the fallback used to re-prefix it.
