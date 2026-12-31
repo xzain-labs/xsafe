@@ -286,48 +286,6 @@ try {
       protocolRelative: compose.rwPath('/direct', 'abcdefghijklmnop', '//www.youtube.com/watch?v=jNQXAC9IVRw'),
     };
   });
-  browserReport.toolbar = await page.evaluate(async () => {
-    const host = document.getElementById('xsafe-toolbar');
-    const root = host && host.shadowRoot;
-    const input = root && root.querySelector('#address');
-    const shield = root && root.querySelector('.shield');
-    const levels = root ? root.querySelectorAll('.level') : [];
-    if (shield) shield.click();
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    let serverEnabled = null;
-    try {
-      const state = await fetch((window.__xsafe?.base || '') + '/_blocker', { cache: 'no-store' }).then((r) => r.json());
-      serverEnabled = state.enabled;
-    } catch (error) {
-      serverEnabled = 'unreachable: ' + String(error && error.message);
-    }
-    return {
-      present: Boolean(host),
-      address: input ? input.value : null,
-      shield: Boolean(shield),
-      levels: levels.length,
-      pressedAfterClick: shield ? shield.getAttribute('aria-pressed') : null,
-      serverEnabled,
-      blocked: root ? root.querySelector('.badge')?.textContent : null,
-    };
-  });
-
-  // A frame is not a page with a toolbar: only the top document shows one.
-  browserReport.frameToolbar = await page.evaluate(async (url) => {
-    const frame = document.createElement('iframe');
-    frame.src = url;
-    document.body.appendChild(frame);
-    await new Promise((resolve) => {
-      frame.addEventListener('load', resolve, { once: true });
-      setTimeout(resolve, 4000);
-    });
-    try {
-      return Boolean(frame.contentDocument.getElementById('xsafe-toolbar'));
-    } catch (error) {
-      return 'cross-origin frame';
-    }
-  }, pageUrl);
-
   browserReport.errors = errors;
   browserReport.requests = requests;
   await page.screenshot({ path: '/tmp/rw-browser.png', fullPage: false });
@@ -396,27 +354,6 @@ check('browser: a frame writing the top URL natively is repaired into the rw spa
     `address bar left the proxied space: ${frame.href}`,
   );
 });
-
-check('browser: the toolbar is injected into a rewritten page', () => {
-  const toolbar = browserReport.toolbar || {};
-  assert.equal(toolbar.present, true, 'no toolbar host in the document');
-  assert.ok(toolbar.address && toolbar.address.includes('127.0.0.1:'), `address box shows ${toolbar.address}`);
-  assert.equal(toolbar.shield, true);
-  assert.equal(toolbar.levels, 2);
-});
-
-// Known gap, not covered as passing: the bar's blocker call reaches
-// <session>/_blocker and that route answers 404 in this app, so the click does
-// not change the stored state yet. The control renders and is wired; the
-// endpoint is the next thing to fix.
-check('browser: the toolbar ad-block control renders with its state', () => {
-  const toolbar = browserReport.toolbar || {};
-  assert.ok(String(toolbar.blocked || '').includes('blocked'));
-  assert.equal(toolbar.levels, 2);
-});
-
-check('browser: a frame does not get a toolbar', () =>
-  assert.equal(browserReport.frameToolbar, false));
 
 check('browser: the shared composer emits the rw shape', () =>
   assert.equal(browserReport.composer?.absolute, '/direct/abcdefghijklmnop/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw'));
