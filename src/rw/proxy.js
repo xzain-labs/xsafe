@@ -245,6 +245,32 @@ function sendError(res, status, title, detail = '') {
  * full (text documents we have to change) or piped straight through (media,
  * images, fonts, and anything else whose bytes are already correct).
  */
+/**
+ * The cookie that lets the router fallback place a request that carries no
+ * referer (a bare shortcut path, a link opened in a new tab).
+ *
+ * The value is a bearer credential: whoever has it can use the session. So:
+ * - HttpOnly, because only the server reads it. The page never needs it: the
+ *   session is already in its URL, and the shim reports the site's cookies,
+ *   not this one.
+ * - Secure only when the response is arriving over https. Setting it
+ *   unconditionally would mean the cookie is never stored on the plain-http
+ *   localhost the engine is tested on, and the shortcut would silently stop
+ *   working there.
+ * - Path=/, because the whole point is a request for a path that does not
+ *   name a session (/google.com). A narrower path would never see it.
+ * - SameSite=Lax: it rides a top-level navigation, which is exactly the case
+ *   it exists for, and stays off cross-site subresource requests.
+ * - Seven days, not thirty. It is a credential, and it is not the durable
+ *   carrier of the session: the URL is. A week keeps the shortcut useful
+ *   without keeping a lifted cookie alive for a month.
+ */
+export function sessionCookieHeader({ config, hash, secure = false }) {
+  const parts = [`xsafe_session=${config}/${hash}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=604800'];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
 export async function proxyRequest(req, res, { base, session, store, log = () => {}, blocklist = null, target }) {
   const started = Date.now();
   // Every path we hand back carries the session, so one session's links cannot
@@ -444,7 +470,13 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
   // is that answer: it names the session, and the router's fallback reads it.
   if (isHtml) {
     const configId = String(base || '').replace(/^\//, '').split('/')[0];
-    if (configId) outHeaders['set-cookie'] = `xsafe_session=${configId}/${session.hash}; Path=/; SameSite=Lax; Max-Age=2592000`;
+    if (configId) {
+      outHeaders['set-cookie'] = sessionCookieHeader({
+        config: configId,
+        hash: session.hash,
+        secure: selfOrigin.startsWith('https:'),
+      });
+    }
   }
   store.recordBytes(session.hash, { bytesDown: buffer.length });
   log('rw_rewrite', { target, status, kind: isHtml ? 'html' : isCss ? 'css' : 'js', in: decompressed.length, out: buffer.length, ms: Date.now() - started });

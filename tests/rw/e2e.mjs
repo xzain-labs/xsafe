@@ -189,6 +189,7 @@ check('a proxied path with no scheme segment still names a host and a scheme', (
 // and hands rewritten literals to `new URL(…)`. Both throw on a relative path,
 // and the throw killed the module before it wired any handler.
 const { rewriteJs } = await import('../../src/rw/js.js');
+const proxyModule = await import('../../src/rw/proxy.js');
 
 check('a URL literal used as a base stays absolute', () => {
   const rewritten = rewriteJs('var b=new URL(a,"https://a")', {
@@ -228,6 +229,27 @@ const cookieBJson = await cookieB.json();
 check('a proxied document sets the session cookie the router fallback reads', () => {
   const header = String(pageResponse.headers.get('set-cookie') || '');
   assert.match(header, new RegExp(`xsafe_session=direct/${session.hash}`));
+});
+
+// The cookie carries a bearer credential, so a script must not be able to read
+// it, and it must only be marked Secure where it can actually be stored.
+check('the session cookie is HttpOnly', () => {
+  const header = String(pageResponse.headers.get('set-cookie') || '');
+  assert.match(header, /; HttpOnly/);
+});
+
+check('the session cookie is not Secure over plain http', () => {
+  const header = String(pageResponse.headers.get('set-cookie') || '');
+  assert.equal(/; Secure/.test(header), false, header);
+});
+
+check('the session cookie is Secure when the request arrived over https', () => {
+  const { sessionCookieHeader } = proxyModule;
+  const secure = sessionCookieHeader({ config: 'direct', hash: 'abc', secure: true });
+  const plain = sessionCookieHeader({ config: 'direct', hash: 'abc', secure: false });
+  assert.match(secure, /; Secure$/);
+  assert.equal(/; Secure/.test(plain), false);
+  assert.match(plain, /HttpOnly/);
 });
 
 check('the jar is keyed by session alone: another client reads the same cookie', () => {
