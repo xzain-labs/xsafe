@@ -177,6 +177,12 @@ try {
     assert.match(String(mintedWithPath.headers.get('location') || ''), /\/rw\/https\/google\.com\/search\?q=x$/);
   });
 
+  const mintedAsset = await fetch(`http://127.0.0.1:${port}/direct/google.com`, {
+    redirect: 'manual',
+    headers: { accept: 'image/png', 'sec-fetch-mode': 'no-cors' },
+  });
+  check('a host after the config does not mint for an asset request', () => assert.notEqual(mintedAsset.status, 302));
+
   // An existing session is used, not replaced.
   const existing = await fetch(`http://127.0.0.1:${port}/direct/${hash}`, nav);
   check('an existing session path is left to the app', () => assert.notEqual(existing.status, 302));

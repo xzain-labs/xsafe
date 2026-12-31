@@ -11,7 +11,7 @@ import { SessionStore, readInternalToken } from './store.js';
 import { createWorkerApp } from './worker.js';
 import { createWispHandler } from './wisp.js';
 import { Blocklist } from './blocklist.js';
-import { createRewriteWsHandler, originFallback, encodeWithBase } from './rw/index.js';
+import { createRewriteWsHandler, originFallback, encodeWithBase, isNavigation } from './rw/index.js';
 import { isConfigId, slugify, safeEqual, normaliseTarget, ensureAdminToken } from './util.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -369,6 +369,10 @@ export async function startRouter() {
     if (!allConfigs().some((c) => c.id === configId)) return next();
     if (second === 'internal' || second === 'health') return next();
     if (/^[a-z0-9]{20,64}$/.test(second)) return next();
+    // Only a navigation mints a session: an image or a no-cors fetch to a path
+    // that happens to look like a host is not someone asking to open a page,
+    // and minting one for it just leaves junk sessions behind.
+    if (!isNavigation(req)) return next();
 
     const rest = req.originalUrl.slice(`/${configId}/`.length);
     const created = await callWorker(configId, '/internal/sessions', { method: 'POST', body: {}, token: internalToken });

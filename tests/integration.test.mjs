@@ -223,7 +223,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
     assert.equal(detail.session.history[0].host, 'example.com');
     assert.equal(detail.session.cookies.length, 1);
 
-    const friendly = await fetch(`${origin}/direct/example.com`, { redirect: 'manual' });
+    const friendly = await fetch(`${origin}/direct/example.com`, { redirect: 'manual', headers: { accept: 'text/html' } });
     assert.equal(friendly.status, 302);
     assert.match(friendly.headers.get('location'), /^\/direct\/[a-z2-7]{26}\/rw\/https\/example\.com$/);
   });
@@ -237,7 +237,7 @@ test('router + worker serve one session end to end', { timeout: 90000 }, async (
   });
 
   await t.test('friendly URLs create a session and redirect to the canonical form', async () => {
-    const response = await fetch(`${origin}/us-21/example.com`, { redirect: 'manual' });
+    const response = await fetch(`${origin}/us-21/example.com`, { redirect: 'manual', headers: { accept: 'text/html' } });
     assert.equal(response.status, 302);
     const location = response.headers.get('location');
     assert.match(location, /^\/us-21\/[a-z2-7]{26}\/rw\/https\/example\.com$/);
