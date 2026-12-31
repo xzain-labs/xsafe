@@ -119,6 +119,18 @@ try {
     assert.notEqual(unrooted.status, 302);
   });
 
+  // The shape a target without a scheme used to produce: /rw/<host>/<path>.
+  // The host must not be read as the scheme, so the engine has to serve it
+  // (as https) rather than answer "Not a proxied URL".
+  const schemeLess = await fetch(`http://127.0.0.1:${port}/direct/${hash}/rw/127.0.0.1:1/index.html`, {
+    redirect: 'manual',
+  });
+  const schemeLessBody = await schemeLess.text();
+  check('a proxied path with no scheme segment is not answered as an unproxied URL', () => {
+    assert.equal(schemeLessBody.includes('Not a proxied URL'), false);
+    assert.notEqual(schemeLess.status, 404);
+  });
+
   // The session's own endpoints are the app's, not the site's: the shim fetches
   // _cookies on every load and the fallback used to re-prefix it.
   const cookies = await fetch(`http://127.0.0.1:${port}/direct/${hash}/_cookies?url=x`, {

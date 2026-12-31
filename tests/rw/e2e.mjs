@@ -155,11 +155,27 @@ check('manifest icon paths are rewritten', () => assert.match(manifestBody.icons
 
 // ---- one composer for proxied URLs -------------------------------------
 
-const { encodeWithBase } = await import('../../src/rw/url.js');
+const { encodeWithBase, parseProxyPath } = await import('../../src/rw/url.js');
 check('the server composer puts rw/<scheme>/ before the host', () => {
   const composed = encodeWithBase(`/direct/${session.hash}`, 'https://www.youtube.com/watch?v=jNQXAC9IVRw');
   assert.equal(composed, `/direct/${session.hash}/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw`);
   assert.ok(composed.indexOf('/rw/https/') < composed.indexOf('www.youtube.com'));
+});
+
+// A target can reach a composer without its scheme (an input box, a decoded
+// handoff, a string a page built from host + pathname). Dropping the segment
+// then produces /rw/<host>/<path>, where the host sits in the scheme position
+// and the engine cannot parse the path at all.
+check('the server composer resolves a scheme-less target instead of dropping the scheme', () => {
+  const composed = encodeWithBase(`/direct/${session.hash}`, 'www.youtube.com/watch?v=jNQXAC9IVRw');
+  assert.equal(composed, `/direct/${session.hash}/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw`);
+  assert.ok(composed.indexOf('/rw/https/') < composed.indexOf('www.youtube.com'));
+});
+
+check('a proxied path with no scheme segment still names a host and a scheme', () => {
+  const parsed = parseProxyPath('/rw/www.youtube.com/watch');
+  assert.deepEqual(parsed, { scheme: 'https', host: 'www.youtube.com', path: '/watch' });
+  assert.equal(parseProxyPath('/rw/notahost/x'), null);
 });
 
 // ---- the browser -------------------------------------------------------
@@ -205,7 +221,11 @@ try {
   browserReport.composer = await page.evaluate(() => {
     const compose = window.__xsafeCompose;
     if (!compose) return null;
-    return compose.rwPath('/direct', 'abcdefghijklmnop', 'https://www.youtube.com/watch?v=jNQXAC9IVRw');
+    return {
+      absolute: compose.rwPath('/direct', 'abcdefghijklmnop', 'https://www.youtube.com/watch?v=jNQXAC9IVRw'),
+      schemeLess: compose.rwPath('/direct', 'abcdefghijklmnop', 'www.youtube.com/watch?v=jNQXAC9IVRw'),
+      protocolRelative: compose.rwPath('/direct', 'abcdefghijklmnop', '//www.youtube.com/watch?v=jNQXAC9IVRw'),
+    };
   });
   browserReport.errors = errors;
   browserReport.requests = requests;
@@ -233,7 +253,12 @@ check('browser: video duration read', () => assert.ok(browserReport.text.videoDu
 check('browser: no page errors', () => assert.deepEqual(browserReport.errors, []));
 check('browser: csp page script ran', () => assert.equal(browserReport.cspTitle, 'csp ran'));
 check('browser: the shared composer emits the rw shape', () =>
-  assert.equal(browserReport.composer, '/direct/abcdefghijklmnop/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw'));
+  assert.equal(browserReport.composer?.absolute, '/direct/abcdefghijklmnop/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw'));
+
+check('browser: the shared composer resolves a scheme-less target to https', () => {
+  assert.equal(browserReport.composer?.schemeLess, '/direct/abcdefghijklmnop/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw');
+  assert.equal(browserReport.composer?.protocolRelative, '/direct/abcdefghijklmnop/rw/https/www.youtube.com/watch?v=jNQXAC9IVRw');
+});
 
 console.log('\nbrowser report:', JSON.stringify(browserReport, null, 2));
 

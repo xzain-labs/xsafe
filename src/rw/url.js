@@ -21,9 +21,20 @@ const PASSTHROUGH = /^(?:javascript|mailto|tel|sms|data|blob|about|chrome|chrome
 
 /** Absolute URL -> `/rw/<scheme>/<host><path><search>`, or null if it is not proxyable. */
 export function encodeUrl(input) {
+  // A target without a scheme is resolved against https rather than rejected:
+  // the alternative is a path whose scheme segment is missing, which parses as
+  // a host in the scheme position.
+  const raw0 = input instanceof URL ? input.href : String(input == null ? '' : input).trim();
+  const absolute = /^[a-z][a-z0-9+.-]*:/i.test(raw0)
+    ? raw0
+    : raw0.startsWith('//')
+      ? `https:${raw0}`
+      : raw0
+        ? `https://${raw0}`
+        : '';
   let url;
   try {
-    url = input instanceof URL ? input : new URL(String(input));
+    url = input instanceof URL ? input : new URL(absolute);
   } catch {
     return null;
   }
@@ -32,7 +43,7 @@ export function encodeUrl(input) {
   // A bare origin keeps the slash the author wrote: `"https://host" + "/x"`
   // must not become `//x`, and `"https://host/" + "x"` must not become
   // `hostx`. The parsed URL cannot tell the two apart, so the raw string does.
-  const raw = String(input).split('#')[0].split('?')[0];
+  const raw = absolute.split('#')[0].split('?')[0];
   const path = url.pathname === '/' ? (raw.endsWith('/') ? '/' : '') : url.pathname;
   return `/${ROUTE}/${scheme}/${url.host}${path}${url.search}`;
 }
@@ -52,17 +63,33 @@ export function parseProxyPath(pathname) {
   const rest = pathname.slice(ROUTE.length + 2);
   const slash = rest.indexOf('/');
   const authority = slash === -1 ? rest : rest.slice(0, slash);
-  const at = authority.indexOf('/');
-  const first = at === -1 ? authority : authority.slice(0, at);
-  const scheme = first.toLowerCase();
-  if (!PROXY_SCHEMES.has(scheme)) return null;
-  const afterScheme = rest.slice(scheme.length + 1);
+  const first = authority.toLowerCase();
+  let scheme;
+  let afterScheme;
+  if (PROXY_SCHEMES.has(first)) {
+    scheme = first;
+    afterScheme = rest.slice(first.length + 1);
+  } else if (looksLikeHost(first)) {
+    // `/rw/www.youtube.com/watch?v=…`: the scheme segment is missing and the
+    // host is sitting where it belongs. A host is not a scheme, so this is not
+    // ambiguous — serve it over https instead of refusing the URL.
+    scheme = 'https';
+    afterScheme = rest;
+  } else {
+    return null;
+  }
   if (!afterScheme) return null;
   const pathStart = afterScheme.indexOf('/');
   const host = pathStart === -1 ? afterScheme : afterScheme.slice(0, pathStart);
   if (!host) return null;
   const path = pathStart === -1 ? '/' : afterScheme.slice(pathStart);
   return { scheme, host, path };
+}
+
+/** `example.com`, `example.com:8080`, `localhost:3000` — a host, never a scheme. */
+function looksLikeHost(value) {
+  if (!/^[a-z0-9.-]+(?::\d+)?$/.test(value)) return false;
+  return value.includes('.') || value.includes(':') || value === 'localhost';
 }
 
 /** The absolute upstream URL for an incoming proxy request. */
