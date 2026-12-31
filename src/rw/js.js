@@ -61,7 +61,7 @@ function tokensOf(code) {
 }
 
 /** Rewrite one JavaScript source text. */
-export function rewriteJs(code, { base = '', pageUrl = '' } = {}) {
+export function rewriteJs(code, { base = '', pageUrl = '', selfOrigin = '' } = {}) {
   if (typeof code !== 'string' || !code) return code;
   const host = (() => {
     try {
@@ -89,14 +89,48 @@ export function rewriteJs(code, { base = '', pageUrl = '' } = {}) {
   const tokens = tokensOf(code);
   const edits = [];
   const literal = (value) => JSON.stringify(value);
+  // A rewritten URL literal has to stay a valid absolute URL: page code hands
+  // these strings to `new URL(…)`, and a relative path there throws. When the
+  // request's own origin is known, the rewrite carries it.
+  const urlPrefix = selfOrigin ? `${selfOrigin}${base}` : base;
+
+  // A string handed to `new URL(…)` is not a URL the page will fetch: it is an
+  // argument the constructor parses, and the constructor requires an absolute
+  // URL. Rewriting one into a relative path made it throw `Invalid URL` — as
+  // the base of `new URL(a, "https://a")` and as the argument of `new URL(s)`
+  // — and the module died before it wired any handler. These stay absolute;
+  // the shim proxies them when the page actually requests them.
+  const baseStrings = new Set();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.type.label !== 'name' || token.value !== 'URL') continue;
+    const next = tokens[i + 1];
+    if (!next || next.type.label !== '(') continue;
+    const previous = tokens[i - 1];
+    // `new` is a keyword token, so its label is "new", not "name".
+    const isConstructor = previous && (previous.type.label === 'new' || (previous.type.label === 'name' && previous.value === 'new'));
+    const isMember = previous && (previous.type.label === '.' || previous.type.label === '?.');
+    if (!isConstructor && !isMember) continue;
+    let depth = 0;
+    for (let j = i + 1; j < tokens.length; j += 1) {
+      const inner = tokens[j];
+      const label = inner.type.label;
+      if (label === '(' || label === '[' || label === '{') depth += 1;
+      else if (label === ')' || label === ']' || label === '}') {
+        depth -= 1;
+        if (depth === 0) break;
+      } else if (label === 'string' || label === 'template') baseStrings.add(j);
+    }
+  }
 
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
 
     if (token.type.label === 'string') {
+      if (baseStrings.has(i)) continue;
       const absolute = absoluteUrlInString(token.value);
       if (!absolute) continue;
-      const encoded = base ? `${base}${encodeUrl(absolute) || ''}` : encodeUrl(absolute);
+      const encoded = urlPrefix ? `${urlPrefix}${encodeUrl(absolute) || ''}` : encodeUrl(absolute);
       if (!encoded) continue;
       const quote = quoteOf(code.slice(token.start, token.end));
       edits.push({ start: token.start, end: token.end, text: `${quote}${encoded}${quote}` });
@@ -104,13 +138,14 @@ export function rewriteJs(code, { base = '', pageUrl = '' } = {}) {
     }
 
     if (token.type.label === 'template') {
+      if (baseStrings.has(i)) continue;
       // Only whole quasis: absolute URLs inside a template literal, no
       // attempt to rewrite the interpolated parts.
       const raw = code.slice(token.start, token.end);
       if (!/https?:\/\//i.test(raw)) continue;
       const replaced = raw.replace(/https?:\/\/[^\s'"`<>\\]+/gi, (match) => {
         const encoded = encodeUrl(match);
-        return encoded ? (base ? `${base}${encoded}` : encoded) : match;
+        return encoded ? (urlPrefix ? `${urlPrefix}${encoded}` : encoded) : match;
       });
       if (replaced !== raw) edits.push({ start: token.start, end: token.end, text: replaced });
       continue;

@@ -82,7 +82,14 @@ check('css @import rewritten', () => assert.match(css, new RegExp(`@import "${pr
 
 const jsResponse = await get(`${site}/app.js`);
 const js = await jsResponse.text();
-check('js absolute url rewritten', () => assert.match(js, new RegExp(`"${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/api/data\\.json"`)));
+// A URL literal in a script is rewritten to a URL the page can still parse:
+// page code hands these strings to `new URL(…)`, which throws on a relative
+// path and takes the whole module down with it.
+check('js absolute url rewritten to an absolute proxied url', () => {
+  const match = new RegExp(`"(http://[^"]*${prefix}/rw/http/127\\.0\\.0\\.1:${origin.port}/api/data\\.json)"`).exec(js);
+  assert.ok(match, `no absolute proxied url in the rewritten script: ${js.slice(0, 200)}`);
+  assert.equal(new URL(match[1]).pathname.startsWith(`${prefix}/rw/`), true);
+});
 check('js document.domain replaced with the site host', () => assert.match(js, new RegExp(`"127\\.0\\.0\\.1:${origin.port}"`)));
 check('js ws url rewritten', () => assert.match(js, new RegExp(`/direct/${session.hash}/rw/ws/127\\.0\\.0\\.1:${origin.port}/ws`)));
 
@@ -176,6 +183,32 @@ check('a proxied path with no scheme segment still names a host and a scheme', (
   const parsed = parseProxyPath('/rw/www.youtube.com/watch');
   assert.deepEqual(parsed, { scheme: 'https', host: 'www.youtube.com', path: '/watch' });
   assert.equal(parseProxyPath('/rw/notahost/x'), null);
+});
+
+// The sign-in page's module builds a URL parser with `new URL(a, "https://a")`
+// and hands rewritten literals to `new URL(…)`. Both throw on a relative path,
+// and the throw killed the module before it wired any handler.
+const { rewriteJs } = await import('../../src/rw/js.js');
+
+check('a URL literal used as a base stays absolute', () => {
+  const rewritten = rewriteJs('var b=new URL(a,"https://a")', {
+    base: `/direct/${session.hash}`,
+    pageUrl: 'https://accounts.google.com/v3/signin/identifier',
+    selfOrigin: `http://127.0.0.1:${port}`,
+  });
+  assert.equal(rewritten, 'var b=new URL(a,"https://a")');
+});
+
+check('a rewritten URL literal is still a valid URL', () => {
+  const rewritten = rewriteJs('var u="https://play.google.com/log?format=json&hasfast=true"', {
+    base: `/direct/${session.hash}`,
+    pageUrl: 'https://accounts.google.com/v3/signin/identifier',
+    selfOrigin: `http://127.0.0.1:${port}`,
+  });
+  const literal = /"([^"]+)"/.exec(rewritten);
+  assert.ok(literal, rewritten);
+  const parsed = new URL(literal[1]);
+  assert.equal(parsed.pathname.startsWith(`/direct/${session.hash}/rw/https/play.google.com`), true);
 });
 
 // ---- the browser -------------------------------------------------------

@@ -408,17 +408,22 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
   const charset = charsetOf(contentType, decompressed);
   const text = decodeText(decompressed, charset);
 
+  // The request's own origin, so a rewritten URL inside a script stays an
+  // absolute URL: page code hands those strings to `new URL(…)`, and a relative
+  // path there throws and takes the module down with it.
+  const selfOrigin = `${req.headers['x-forwarded-proto'] || req.protocol || 'http'}://${req.headers.host || ''}`;
+
   let output;
   try {
     if (isHtml) {
       output =
         process.env.XSAFE_RW_HTML === 'passthrough'
           ? injectShimOnly(text, { base: siteBase, pageUrl: target, cookies: jar.matching(target) })
-          : rewriteHtml(text, { base: siteBase, pageUrl: target, cookies: jar.matching(target) });
+          : rewriteHtml(text, { base: siteBase, pageUrl: target, cookies: jar.matching(target), selfOrigin });
     }
     else if (isCss) output = rewriteCss(text, { baseUrl: target, base: siteBase });
     else if (isManifest) output = rewriteManifest(text, siteBase, target) ?? text;
-    else output = rewriteJs(text, { base: siteBase, pageUrl: target });
+    else output = rewriteJs(text, { base: siteBase, pageUrl: target, selfOrigin });
   } catch (err) {
     log('rw_rewrite_error', { target, error: err.message });
     output = text;

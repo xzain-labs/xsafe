@@ -122,7 +122,7 @@ export function injectShimOnly(html, { base, pageUrl, cookies = '' }) {
   return tag + html;
 }
 
-export function rewriteHtml(html, { base, pageUrl, depth = 0, cookies = '' }) {
+export function rewriteHtml(html, { base, pageUrl, depth = 0, cookies = '', selfOrigin = '' }) {
   if (typeof html !== 'string' || !html) return html;
   const $ = load(html, { scriptingEnabled: true });
 
@@ -183,7 +183,7 @@ export function rewriteHtml(html, { base, pageUrl, depth = 0, cookies = '' }) {
 
     if (node.attr('srcdoc') !== undefined && depth < 2) {
       const inner = node.attr('srcdoc') || '';
-      node.attr('srcdoc', rewriteHtml(inner, { base, pageUrl: effectiveBase, depth: depth + 1, cookies }));
+      node.attr('srcdoc', rewriteHtml(inner, { base, pageUrl: effectiveBase, depth: depth + 1, cookies, selfOrigin }));
     }
 
     const tag = (element.name || '').toLowerCase();
@@ -196,7 +196,7 @@ export function rewriteHtml(html, { base, pageUrl, depth = 0, cookies = '' }) {
       if (type && NON_JS_SCRIPT_TYPES.test(type)) return;
       if (node.attr('src')) return; // external: rewritten as a URL above, body handled when fetched
       const code = node.html();
-      if (code && code.trim()) node.text(rewriteJs(code, { base, pageUrl: effectiveBase }));
+      if (code && code.trim()) node.text(rewriteJs(code, { base, pageUrl: effectiveBase, selfOrigin }));
     }
   });
 
