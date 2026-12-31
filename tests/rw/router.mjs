@@ -159,6 +159,28 @@ try {
     assert.match(String(bareNoCookie.headers.get('location') || ''), /^\/direct\/[a-z0-9]{20,64}\/rw\/https\/google\.com$/);
   });
 
+  // The general case: any path of ours that carries a session belongs to that
+  // session's site, whatever shape the path has. /results is not host-shaped.
+  const results = await fetch(`http://127.0.0.1:${port}/results?search_query=x&pbjreload=102`, {
+    redirect: 'manual',
+    headers: { accept: 'text/html', 'sec-fetch-mode': 'navigate', cookie: `xsafe_session=direct/${hash}; xsafe_site=https://www.youtube.com` },
+  });
+  check('a non-host-shaped path with a session and site cookie lands in the rw space', () => {
+    assert.equal(results.status, 302);
+    assert.equal(
+      String(results.headers.get('location')),
+      `/direct/${hash}/rw/https/www.youtube.com/results?search_query=x&pbjreload=102`,
+    );
+  });
+
+  const resultsNoCookies = await fetch(`http://127.0.0.1:${port}/results?search_query=x`, {
+    redirect: 'manual',
+    headers: { accept: 'text/html', 'sec-fetch-mode': 'navigate' },
+  });
+  check('a non-host-shaped path with no session and no site is not redirected', () => {
+    assert.notEqual(resultsNoCookies.status, 302);
+  });
+
   // An asset that happens to look like a host path is not a navigation.
   const asset = await fetch(`http://127.0.0.1:${port}/stray.png`, { redirect: 'manual', headers: { accept: 'image/png' } });
   check('an asset request is not redirected', () => assert.notEqual(asset.status, 302));

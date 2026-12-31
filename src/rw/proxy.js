@@ -265,6 +265,28 @@ function sendError(res, status, title, detail = '') {
  *   carrier of the session: the URL is. A week keeps the shortcut useful
  *   without keeping a lifted cookie alive for a month.
  */
+/** The origin a storage entry belongs to: scheme + host, no path. */
+function originOfTarget(target) {
+  try {
+    const url = new URL(target);
+    return `${url.protocol}//${url.host}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * The site this session was last looking at. A navigation with no referer (a
+ * link opened in a new tab, a script's relative path) still has to land on the
+ * right site, and the path alone cannot say which site it belongs to.
+ */
+export function siteCookieHeader({ target, secure = false }) {
+  const origin = originOfTarget(target);
+  const parts = [`xsafe_site=${origin}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=604800'];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
 export function sessionCookieHeader({ config, hash, secure = false }) {
   const parts = [`xsafe_session=${config}/${hash}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=604800'];
   if (secure) parts.push('Secure');
@@ -471,11 +493,14 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
   if (isHtml) {
     const configId = String(base || '').replace(/^\//, '').split('/')[0];
     if (configId) {
-      outHeaders['set-cookie'] = sessionCookieHeader({
-        config: configId,
-        hash: session.hash,
-        secure: selfOrigin.startsWith('https:'),
-      });
+      outHeaders['set-cookie'] = [
+        sessionCookieHeader({
+          config: configId,
+          hash: session.hash,
+          secure: selfOrigin.startsWith('https:'),
+        }),
+        siteCookieHeader({ target, secure: selfOrigin.startsWith('https:') }),
+      ];
     }
   }
   store.recordBytes(session.hash, { bytesDown: buffer.length });

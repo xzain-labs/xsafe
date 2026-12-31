@@ -60,6 +60,20 @@ export function originFallback({ base = '', store, log = () => {}, config = '', 
   // could only 404.
   const SESSION_COOKIE = 'xsafe_session';
 
+  function cookieSite(req) {
+    const header = String(req.headers.cookie || '');
+    for (const part of header.split(';')) {
+      const at = part.indexOf('=');
+      if (at === -1) continue;
+      if (part.slice(0, at).trim() !== 'xsafe_site') continue;
+      const value = part.slice(at + 1).trim();
+      const match = /^(https?):\/\/([^/?#]+)$/.exec(value);
+      if (!match) return null;
+      return { scheme: match[1], host: match[2] };
+    }
+    return null;
+  }
+
   function cookieSession(req) {
     const header = String(req.headers.cookie || '');
     for (const part of header.split(';')) {
@@ -102,16 +116,30 @@ export function originFallback({ base = '', store, log = () => {}, config = '', 
       return res.end();
     }
 
-    // No usable referer: a shortcut path or a link opened in a new tab. The
-    // session cookie says whose request this is; with no cookie at all the
-    // path is still a way in, so a session is minted for it. Only a navigation
-    // is worth that: an asset that happens to look like a host path is not a
-    // page anyone asked to open.
+    // No usable referer: a shortcut path, a link opened in a new tab, or a
+    // script that navigated to a path of its own. Only a navigation is worth
+    // rescuing: an asset that happens to look like a page is not one.
     if (!isNavigation(req)) return next();
+
+    // The site comes from the cookie the engine set on the last proxied page.
+    // The shape of the path does not matter — /results?q=… belongs to that site
+    // exactly as much as /google.com does.
+    const site = cookieSite(req);
+    const cookie = cookieSession(req);
+    if (site && cookie) {
+      const hash = (await exists(cookie.hash)) ? cookie.hash : await create(site.host);
+      if (!hash) return next();
+      const configId = cookie.config || config;
+      const location = `${base || `/${configId}`}/${hash}/rw/${site.scheme}/${site.host}${req.originalUrl}`;
+      log('rw_cookie_site_fallback', { from: req.originalUrl.slice(0, 120), to: location.slice(0, 180) });
+      res.writeHead(302, { location, 'cache-control': 'no-store' });
+      return res.end();
+    }
+
+    // Nothing says which site: the path itself has to look like a host.
     const target = bareTarget(req.originalUrl);
     if (!target) return next();
 
-    const cookie = cookieSession(req);
     const cookieOk = cookie && (!config || !cookie.config || cookie.config === config) && (await exists(cookie.hash));
     const known = cookieOk ? cookie : null;
 

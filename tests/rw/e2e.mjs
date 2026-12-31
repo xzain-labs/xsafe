@@ -233,6 +233,11 @@ check('a proxied document sets the session cookie the router fallback reads', ()
 
 // The cookie carries a bearer credential, so a script must not be able to read
 // it, and it must only be marked Secure where it can actually be stored.
+check('a proxied document remembers its site for paths with no referer', () => {
+  const header = String(pageResponse.headers.get('set-cookie') || '');
+  assert.match(header, new RegExp(`xsafe_site=http://127\\.0\\.0\\.1:${origin.port}`));
+});
+
 check('the session cookie is HttpOnly', () => {
   const header = String(pageResponse.headers.get('set-cookie') || '');
   assert.match(header, /; HttpOnly/);
