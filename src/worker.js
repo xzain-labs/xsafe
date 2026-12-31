@@ -282,7 +282,7 @@ export function createWorkerApp({ configId, store, base, internalToken = '', log
     res.type('html').send(renderLauncher({ configId, base, session: req.params.session, target: rest, short: req.params.session.slice(0, 6) }));
   });
 
-  if (rewriteEnabled()) app.use(originFallback({ base, store, log }));
+  if (rewriteEnabled()) app.use(originFallback({ base, store, log, config: configId }));
 
   app.use((req, res) => {
     res.status(404).json({ error: 'not found', path: req.path, config: configId });

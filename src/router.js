@@ -297,7 +297,7 @@ export async function startRouter() {
   // so it is redirected back into that session's proxy path. The handler skips
   // paths that are already proxied, which is what made an earlier version of
   // this loop; see tests/rw/router.mjs.
-  app.use(originFallback({ store: directStore, log }));
+  app.use(originFallback({ store: directStore, log, config: 'direct' }));
 
   // ---- public routing ----------------------------------------------------
 

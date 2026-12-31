@@ -438,6 +438,14 @@ export async function proxyRequest(req, res, { base, session, store, log = () =>
       : `${contentType.split(';')[0]}; charset=utf-8`;
   outHeaders['content-length'] = String(buffer.length);
   outHeaders['cache-control'] = outHeaders['cache-control'] || 'no-cache';
+
+  // A bare shortcut path (`/google.com`) or a link opened in a new tab arrives
+  // with no referer, so the router cannot tell whose request it is. This cookie
+  // is that answer: it names the session, and the router's fallback reads it.
+  if (isHtml) {
+    const configId = String(base || '').replace(/^\//, '').split('/')[0];
+    if (configId) outHeaders['set-cookie'] = `xsafe_session=${configId}/${session.hash}; Path=/; SameSite=Lax; Max-Age=2592000`;
+  }
   store.recordBytes(session.hash, { bytesDown: buffer.length });
   log('rw_rewrite', { target, status, kind: isHtml ? 'html' : isCss ? 'css' : 'js', in: decompressed.length, out: buffer.length, ms: Date.now() - started });
   res.writeHead(status, outHeaders);

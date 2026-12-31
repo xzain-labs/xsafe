@@ -131,6 +131,31 @@ try {
     assert.notEqual(schemeLess.status, 404);
   });
 
+  // A bare shortcut path, or a link opened in a new tab, carries no referer.
+  // The cookie the engine sets on every proxied document says whose it is.
+  const bare = await fetch(`http://127.0.0.1:${port}/google.com`, {
+    redirect: 'manual',
+    headers: { cookie: `xsafe_session=direct/${hash}` },
+  });
+  check('a bare shortcut path with a session cookie lands inside the rw space', () => {
+    assert.equal(bare.status, 302);
+    assert.equal(String(bare.headers.get('location')), `/direct/${hash}/rw/https/google.com`);
+  });
+
+  const bareWithQuery = await fetch(`http://127.0.0.1:${port}/google.com/search?q=x`, {
+    redirect: 'manual',
+    headers: { cookie: `xsafe_session=direct/${hash}` },
+  });
+  check('a bare shortcut path keeps its path and query', () => {
+    assert.equal(bareWithQuery.status, 302);
+    assert.equal(String(bareWithQuery.headers.get('location')), `/direct/${hash}/rw/https/google.com/search?q=x`);
+  });
+
+  const bareNoCookie = await fetch(`http://127.0.0.1:${port}/google.com`, { redirect: 'manual' });
+  check('the same bare path with no session cookie is not redirected', () => {
+    assert.notEqual(bareNoCookie.status, 302);
+  });
+
   // The session's own endpoints are the app's, not the site's: the shim fetches
   // _cookies on every load and the fallback used to re-prefix it.
   const cookies = await fetch(`http://127.0.0.1:${port}/direct/${hash}/_cookies?url=x`, {

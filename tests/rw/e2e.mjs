@@ -211,6 +211,32 @@ check('a rewritten URL literal is still a valid URL', () => {
   assert.equal(parsed.pathname.startsWith(`/direct/${session.hash}/rw/https/play.google.com`), true);
 });
 
+// A fresh browser that only has the session hash has to see the same jar: the
+// hash is the credential, and nothing per-browser may enter the key.
+const sessionRoot = site.slice(0, site.indexOf('/rw/'));
+const cookieA = await fetch(`${sessionRoot}/_cookies`, {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({
+    url: `http://127.0.0.1:${origin.port}/`,
+    cookies: [{ name: 'shared', value: 'yes', domain: '127.0.0.1', path: '/' }],
+  }),
+});
+const cookieB = await fetch(`${sessionRoot}/_cookies?url=${encodeURIComponent(`http://127.0.0.1:${origin.port}/`)}`);
+const cookieBJson = await cookieB.json();
+
+check('a proxied document sets the session cookie the router fallback reads', () => {
+  const header = String(pageResponse.headers.get('set-cookie') || '');
+  assert.match(header, new RegExp(`xsafe_session=direct/${session.hash}`));
+});
+
+check('the jar is keyed by session alone: another client reads the same cookie', () => {
+  assert.equal(cookieA.status, 200);
+  const names = (cookieBJson.cookies || []).map((cookie) => `${cookie.name}=${cookie.value}`);
+  assert.ok(names.includes('shared=yes'), `second client saw ${JSON.stringify(names)}`);
+});
+
+
 // ---- the browser -------------------------------------------------------
 
 const { default: puppeteer } = await import('puppeteer-core');
