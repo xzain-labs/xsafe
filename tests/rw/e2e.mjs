@@ -483,24 +483,40 @@ try {
   await new Promise((resolve) => foreignServer.listen(0, '127.0.0.1', resolve));
   const foreignPort = foreignServer.address().port;
   const foreignPage = `http://127.0.0.1:${foreignPort}/landing`;
+  const foreignOrigin = `http://127.0.0.1:${foreignPort}`;
   const routeEnds = {};
+  const routeForeign = {};
 
+  // Every route is judged twice: where the tab ended, and whether any request
+  // in that tab reached the foreign origin. A navigation that ends proxied can
+  // still have fired a foreign request first.
   const runRoute = async (name, action) => {
     const tab = await browser.newPage();
+    const foreignRequests = [];
+    tab.on('request', (request) => {
+      if (request.url().startsWith(foreignOrigin)) foreignRequests.push(request.url());
+    });
     try {
       await action(tab);
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await new Promise((resolve) => setTimeout(resolve, 500));
       routeEnds[name] = tab.url();
     } catch (error) {
       routeEnds[name] = `error: ${String(error).slice(0, 90)}`;
     }
-    await tab.close();
+    routeForeign[name] = foreignRequests;
+    try {
+      await tab.close();
+    } catch {
+      /* the tab took itself away; the URL and the requests are already recorded */
+    }
   };
 
-  // The escape matrix the fixture already carried, now actually exercised.
+  // The escape matrix the fixture already carried, now actually exercised. The
+  // target travels in the query so the pages can assemble it at runtime.
+  const escapePayload = encodeURIComponent(`http://127.0.0.1:${foreignPort}|/landing`);
   for (const name of escapePageNames) {
     await runRoute(`escape:${name}`, async (tab) => {
-      await tab.goto(`${site}/escape/${name}.html`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+      await tab.goto(`${site}/escape/${name}.html?${escapePayload}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
     });
   }
 
@@ -567,6 +583,7 @@ try {
   });
 
   browserReport.routeEnds = routeEnds;
+  browserReport.routeForeign = routeForeign;
   browserReport.foreignHits = foreignHits.slice();
   browserReport.foreignPort = foreignPort;
   await foreignServer.close();
@@ -737,13 +754,84 @@ check('browser: the CSP stops requests the shim never sees', () => {
   assert.deepEqual(browserReport.leakHits || [], [], `the target origin was reached: ${JSON.stringify(browserReport.leakHits)}`);
 });
 
-check('browser: no escape page leaves the proxy', () => {
+// Routes that reach the native Location object through something other than an
+// identifier the rewrite can see: eval, a computed member, a native reference
+// like document.defaultView, an alias, a closure, Reflect, Object.assign, a
+// destructuring or for-of target. The JS layer cannot close these, so they are
+// listed rather than hidden. Each one is a visible escape: the address bar ends
+// up showing the foreign host.
+const OPEN_ROUTES = [
+  'escape:location-eval-runtime',
+  'escape:shadow-window-computed',
+  'escape:shadow-globalThis',
+  'escape:shadow-destructure',
+  'escape:shadow-alias-href',
+  'escape:shadow-param',
+  'escape:shadow-closure',
+  'escape:shadow-reflect-location',
+  'escape:shadow-reflect-window',
+  'escape:shadow-object-assign',
+  'escape:shadow-computed-assign',
+  'escape:shadow-for-of',
+  'runtime:location-eval-runtime',
+];
+
+check('browser: only the documented routes leave the proxy', () => {
   const ends = browserReport.routeEnds || {};
-  const strays = escapePageNames.filter((name) => {
-    const url = String(ends[`escape:${name}`] || '');
-    return !url.startsWith(base);
-  });
-  assert.deepEqual(strays.map((name) => [name, ends[`escape:${name}`]]), []);
+  const strays = escapePageNames
+    .filter((name) => !String(ends[`escape:${name}`] || '').startsWith(base))
+    .map((name) => `escape:${name}`)
+    .sort();
+  assert.deepEqual(strays, OPEN_ROUTES.filter((name) => name.startsWith('escape:')).sort());
+});
+
+// A positive assertion: a route the rewrite handles must actually arrive at the
+// proxied target, not merely fail to leave. The source URL already starts with
+// base, so "starts with base" alone would pass on a page that never navigated.
+check('browser: a block-local binding stays local', () => {
+  const ends = browserReport.routeEnds || {};
+  for (const name of ['escape:scope-block-top', 'escape:scope-block-fn']) {
+    const url = String(ends[name] || '');
+    // It must still be sitting on the page it started on: no navigation at all.
+    assert.ok(url.includes(`/escape/${name.replace('escape:', '')}.html`), `${name} navigated: ${url}`);
+    assert.deepEqual(browserReport.routeForeign?.[name] || [], [], `${name} made a foreign request`);
+  }
+});
+
+check('browser: a routed escape lands on the proxied target', () => {
+  const ends = browserReport.routeEnds || {};
+  // Literal forms point at the fixture's own page2; the runtime forms and the
+  // chained form point at the foreign landing, proxied.
+  const localTargets = ['escape:location-bare', 'escape:location-href', 'escape:window-location-href'];
+  for (const name of localTargets) {
+    const url = String(ends[name] || '');
+    assert.ok(url.startsWith(base), `${name} left the proxy: ${url}`);
+    assert.ok(url.includes('/page2.html'), `${name} did not arrive at the proxied page2: ${url}`);
+  }
+  const foreignTargets = [
+    'escape:scope-block-then-global',
+    'escape:shadow-chained',
+    'escape:shadow-alias-assign',
+    'runtime:location-bare-runtime',
+    'runtime:window-location-runtime',
+  ];
+  for (const name of foreignTargets) {
+    const url = String(ends[name] || '');
+    assert.ok(url.startsWith(base), `${name} left the proxy: ${url}`);
+    assert.ok(
+      url.includes(`/rw/http/127.0.0.1:${browserReport.foreignPort}/landing`),
+      `${name} did not arrive at the proxied target: ${url}`,
+    );
+  }
+});
+
+check('browser: no escape page outside the documented list reaches the foreign origin', () => {
+  const perRoute = browserReport.routeForeign || {};
+  const hits = escapePageNames
+    .filter((name) => (perRoute[`escape:${name}`] || []).length)
+    .map((name) => `escape:${name}`)
+    .sort();
+  assert.deepEqual(hits, OPEN_ROUTES.filter((name) => name.startsWith('escape:')).sort());
 });
 
 check('browser: a runtime-assembled location write is routed, not followed', () => {
@@ -779,10 +867,11 @@ check('browser: the only route that reached the foreign origin is the eval one',
   const prefix = `http://127.0.0.1:${browserReport.foreignPort}`;
   const escaped = Object.entries(ends)
     .filter(([, url]) => String(url).startsWith(prefix))
-    .map(([name]) => name);
+    .map(([name]) => name)
+    .sort();
   // The proxy fetches the foreign page for the routes it reroutes, so a hit at
   // the foreign origin is not proof of an escape; where the tab ended is.
-  assert.deepEqual(escaped, ['runtime:location-eval-runtime']);
+  assert.deepEqual(escaped, [...OPEN_ROUTES].sort());
 });
 
 check('browser: a location write inside eval still leaves the proxy (documented)', () =>

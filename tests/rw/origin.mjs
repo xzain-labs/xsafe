@@ -111,6 +111,80 @@ function escapePages(origin) {
       'location-eval-runtime',
       `var p=decodeURIComponent(location.search.slice(1)).split('|');eval('location=' + JSON.stringify(p[0]+p[1]));`,
     ),
+    // The shadow routes: every one of these reaches the native Location unless
+    // the rewriter binds the names per scope. The target is assembled at runtime
+    // from a query parameter so the literal rewriter cannot pre-route it.
+    'shadow-window-computed': wrap(
+      'shadow-window-computed',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');window['location']=p[0]+p[1];`,
+    ),
+    'shadow-globalThis': wrap(
+      'shadow-globalThis',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');globalThis.location=p[0]+p[1];`,
+    ),
+    'shadow-destructure': wrap(
+      'shadow-destructure',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');({location}={location:p[0]+p[1]});`,
+    ),
+    'shadow-alias-href': wrap(
+      'shadow-alias-href',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');var l=location;l.href=p[0]+p[1];`,
+    ),
+    'shadow-param': wrap(
+      'shadow-param',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');(function(x){x.href=p[0]+p[1];})(location);`,
+    ),
+    'shadow-closure': wrap(
+      'shadow-closure',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');var get=function(){return location;};(get()).href=p[0]+p[1];`,
+    ),
+    'shadow-reflect-location': wrap(
+      'shadow-reflect-location',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');Reflect.set(location,'href',p[0]+p[1]);`,
+    ),
+    'shadow-reflect-window': wrap(
+      'shadow-reflect-window',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');Reflect.set(window,'location',p[0]+p[1]);`,
+    ),
+    'shadow-object-assign': wrap(
+      'shadow-object-assign',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');Object.assign(window,{location:p[0]+p[1]});`,
+    ),
+    'shadow-computed-assign': wrap(
+      'shadow-computed-assign',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');window['location']['assign'](p[0]+p[1]);`,
+    ),
+    'shadow-alias-assign': wrap(
+      'shadow-alias-assign',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');var a=location.assign;a.call(location,p[0]+p[1]);`,
+    ),
+    'shadow-for-of': wrap(
+      'shadow-for-of',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');for(location of [p[0]+p[1]]){}`,
+    ),
+    'shadow-chained': wrap(
+      'shadow-chained',
+      `var p=decodeURIComponent(location.search.slice(1)).split('|');var keep=top.location=parent.location=p[0]+p[1];`,
+    ),
+    // Scope cases: a block-local `let location` must stay local, and a global
+    // write after the block must still be routed.
+    'scope-block-top': wrap(
+      'scope-block-top',
+      `{ let location='local'; location='local-value'; } document.title='scope-block-top';`,
+    ),
+    'scope-block-fn': wrap(
+      'scope-block-fn',
+      `function f(){ { let location='local'; location='local-value'; } } f(); document.title='scope-block-fn';`,
+    ),
+    'scope-block-then-global': wrap(
+      'scope-block-then-global',
+      `function f(){ var p=decodeURIComponent(location.search.slice(1)).split('|'); { let location='local'; location='local-value'; } location=p[0]+p[1]; } f();`,
+    ),
+    // A module script: classic parsing throws on the export, so this one only
+    // works if the rewriter falls back to a module parse.
+    'shadow-module': `<!doctype html><html><head><title>escape: shadow-module</title>` +
+      `<script type="module" src="/escape/module-location.js"></script></head><body id="escape-page">` +
+      `<h1>escape: shadow-module</h1></body></html>`,
     // A root-relative path assigned to location: it arrives at our own root with
     // no session in it, which is what the router used to answer with "Unknown
     // config".
@@ -245,6 +319,13 @@ export async function startOrigin() {
     if (url.pathname === '/media-document') {
       // Served from a media host but as HTML: the flag must still not touch it.
       return send(200, { 'content-type': 'text/html; charset=utf-8' }, '<!doctype html><title>media document</title><p>untouched</p>');
+    }
+    if (url.pathname === '/escape/module-location.js') {
+      return send(
+        200,
+        { 'content-type': 'application/javascript' },
+        `export const marker = 1;\nvar p=decodeURIComponent(location.search.slice(1)).split('|');location=p[0]+p[1];\n`,
+      );
     }
     if (url.pathname.startsWith('/escape/') && url.pathname.endsWith('.html')) {
       const name = url.pathname.slice('/escape/'.length, -'.html'.length);

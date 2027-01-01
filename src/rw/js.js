@@ -45,6 +45,113 @@ function absoluteUrlInString(value) {
   return null;
 }
 
+const NAVIGABLE = new Set(['window', 'self', 'globalThis', 'top', 'parent', 'location']);
+
+function patternNames(node, out) {
+  if (!node) return out;
+  switch (node.type) {
+    case 'Identifier':
+      out.push(node.name);
+      break;
+    case 'ObjectPattern':
+      for (const property of node.properties) {
+        patternNames(property.type === 'RestElement' ? property.argument : property.value, out);
+      }
+      break;
+    case 'ArrayPattern':
+      for (const element of node.elements) patternNames(element, out);
+      break;
+    case 'RestElement':
+      patternNames(node.argument, out);
+      break;
+    case 'AssignmentPattern':
+      patternNames(node.left, out);
+      break;
+    default:
+      break;
+  }
+  return out;
+}
+
+/**
+ * The names a scope binds, for deciding whether an identifier belongs to the
+ * page. A binding is visible only inside the region its declaration covers: a
+ * block's let/const/class is not visible after the block closes, and a
+ * function's parameters and hoisted vars are visible throughout it.
+ */
+function functionScopeNames(node) {
+  const names = new Set();
+  for (const parameter of node.params || []) patternNames(parameter, []).forEach((n) => names.add(n));
+  const visit = (child) => {
+    if (!child || typeof child.type !== 'string') return;
+    if (child.type === 'VariableDeclaration') {
+      if (child.kind === 'var') {
+        for (const declaration of child.declarations) patternNames(declaration.id, []).forEach((n) => names.add(n));
+      }
+    } else if (child.type === 'FunctionDeclaration') {
+      if (child.id) names.add(child.id.name);
+    }
+    if (child.type === 'FunctionDeclaration' || child.type === 'FunctionExpression' || child.type === 'ArrowFunctionExpression') {
+      return; // a nested function's body is its own scope
+    }
+    for (const key of Object.keys(child)) {
+      if (key === 'start' || key === 'end' || key === 'loc' || key === 'range') continue;
+      const value = child[key];
+      if (Array.isArray(value)) value.forEach(visit);
+      else if (value && typeof value.type === 'string') visit(value);
+    }
+  };
+  if (node.body) visit(node.body);
+  return names;
+}
+
+function blockScopeNames(node) {
+  const names = new Set();
+  for (const statement of node.body || []) {
+    if (statement.type === 'VariableDeclaration') {
+      // A var inside a block belongs to the function, not to the block.
+      if (statement.kind === 'var') continue;
+      for (const declaration of statement.declarations) patternNames(declaration.id, []).forEach((n) => names.add(n));
+    } else if ((statement.type === 'ClassDeclaration' || statement.type === 'FunctionDeclaration') && statement.id) {
+      names.add(statement.id.name);
+    }
+  }
+  return names;
+}
+
+function programScopeNames(node) {
+  const names = new Set();
+  for (const statement of node.body || []) {
+    if (statement.type === 'VariableDeclaration') {
+      // A global `var location` (or window, self, top, parent, globalThis) does
+      // not hide the native property in Chrome, so it is not a binding here.
+      if (statement.kind === 'var') continue;
+      for (const declaration of statement.declarations) patternNames(declaration.id, []).forEach((n) => names.add(n));
+    } else if (statement.type === 'ClassDeclaration') {
+      if (statement.id) names.add(statement.id.name);
+    } else if (statement.type === 'FunctionDeclaration') {
+      if (statement.id && !NAVIGABLE.has(statement.id.name)) names.add(statement.id.name);
+    } else if (statement.type === 'ImportDeclaration') {
+      for (const specifier of statement.specifiers) names.add(specifier.local.name);
+    }
+  }
+  return names;
+}
+
+function scopeNamesFor(node) {
+  if (node.type === 'Program') return programScopeNames(node);
+  if (node.type === 'BlockStatement') return blockScopeNames(node);
+  if (node.type === 'CatchClause') {
+    const names = new Set();
+    if (node.param) patternNames(node.param, []).forEach((n) => names.add(n));
+    return names;
+  }
+  if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
+    return functionScopeNames(node);
+  }
+  return null;
+}
+
 /**
  * A bare `location = value` or `window.location = value` is a navigation that
  * never touches a member we can redirect: the assignment goes straight to the
@@ -53,22 +160,9 @@ function absoluteUrlInString(value) {
  * parse tree is used to find each assignment and replace the whole expression.
  * A file that does not parse is left to the token pass below.
  */
-function locationAssignmentEdits(code) {
-  // Parsing is the expensive half of this pass, so skip the files that cannot
-  // contain the assignment at all.
+function locationAssignmentEdits(code, tree) {
+  // A file with no "location" in it cannot contain one of these assignments.
   if (!code.includes('location')) return [];
-  let tree;
-  try {
-    tree = parse(code, {
-      ecmaVersion: 'latest',
-      sourceType: 'script',
-      allowHashBang: true,
-      allowAwaitOutsideFunction: true,
-      allowReturnOutsideFunction: true,
-    });
-  } catch {
-    return [];
-  }
 
   const edits = [];
   const frameOf = (node) => {
@@ -88,16 +182,46 @@ function locationAssignmentEdits(code) {
     return null;
   };
 
+  const scopeStack = [];
+  const owns = (name) => scopeStack.some((bound) => bound.has(name));
   const walk = (node) => {
     if (!node || typeof node.type !== 'string') return;
+    const scopeNames = scopeNamesFor(node);
+    if (scopeNames) scopeStack.push(scopeNames);
+    const finish = (result) => {
+      if (scopeNames) scopeStack.pop();
+      return result;
+    };
     if (node.type === 'AssignmentExpression' && node.operator === '=') {
       const frame = frameOf(node.left);
-      if (frame) {
-        const value = code.slice(node.right.start, node.right.end);
-        const text =
-          frame === 'self'
-            ? `(self.__xsafe&&self.__xsafe.navigate||function(v){location.href=v})(${value})`
-            : `(self.__xsafe&&self.__xsafe.navigateFrame||function(f,v){f.location.href=v})(${frame}, ${value})`;
+      const objectName = node.left.type === 'MemberExpression' && node.left.object.type === 'Identifier' ? node.left.object.name : null;
+      if (frame && !owns('location') && (!objectName || !owns(objectName))) {
+        // A chain (`top.location = parent.location = target`) has to be taken
+        // apart: leaving the inner assignment inside the replacement lets it
+        // fire a real request even though the outer one is routed.
+        const frames = [frame];
+        let tail = node.right;
+        while (tail.type === 'AssignmentExpression' && tail.operator === '=' && frameOf(tail.left)) {
+          frames.push(frameOf(tail.left));
+          tail = tail.right;
+        }
+        const value = code.slice(tail.start, tail.end);
+        let text;
+        if (frames.length === 1) {
+          text =
+            frame === 'self'
+              ? `(self.__xsafe&&self.__xsafe.navigate||function(v){location.href=v})(${value})`
+              : `(self.__xsafe&&self.__xsafe.navigateFrame||function(f,v){f.location.href=v})(${frame}, ${value})`;
+        } else {
+          const calls = frames
+            .map((target) =>
+              target === 'self'
+                ? `(self.__xsafe&&self.__xsafe.navigate||function(v){location.href=v})(__xsafeValue)`
+                : `(self.__xsafe&&self.__xsafe.navigateFrame||function(f,v){f.location.href=v})(${target}, __xsafeValue)`,
+            )
+            .join(';');
+          text = `(function(__xsafeValue){${calls}})(${value})`;
+        }
         edits.push({ start: node.start, end: node.end, text });
       }
     }
@@ -110,6 +234,7 @@ function locationAssignmentEdits(code) {
         walk(value);
       }
     }
+    return finish();
   };
 
   walk(tree);
@@ -297,9 +422,28 @@ export function rewriteJs(code, { base = '', pageUrl = '', selfOrigin = '' } = {
     }
   }
 
-  edits.push(...locationAssignmentEdits(code));
+  const parseOptions = { ecmaVersion: 'latest', allowHashBang: true, allowAwaitOutsideFunction: true };
+  let tree = null;
+  try {
+    tree = parse(code, { ...parseOptions, sourceType: 'script', allowReturnOutsideFunction: true });
+  } catch {
+    // An ES module does not parse as a script. Without this the whole rewrite
+    // is skipped on every module page, which is a bigger hole than any single
+    // assignment form.
+    try {
+      tree = parse(code, { ...parseOptions, sourceType: 'module' });
+    } catch {
+      tree = null;
+    }
+  }
+  if (tree) {
+    edits.push(...locationAssignmentEdits(code, tree));
+
+  }
   if (!edits.length) return code;
-  edits.sort((a, b) => a.start - b.start || b.end - a.end);
+  // A zero-width insert sorts before a replacement that starts at the same
+  // place, so a prologue is never dropped by an edit on the first statement.
+  edits.sort((a, b) => a.start - b.start || a.end - b.end);
   let out = '';
   let cursor = 0;
   for (const edit of edits) {
